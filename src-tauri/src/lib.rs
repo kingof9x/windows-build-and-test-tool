@@ -1,5 +1,6 @@
 mod builder;
 mod claude;
+mod cleanup;
 mod github;
 mod ledger;
 mod proc;
@@ -37,6 +38,10 @@ fn recipe_store(app: &AppHandle) -> Result<recipes::Store, String> {
 
 fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+fn home(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().home_dir().map_err(|e| e.to_string())
 }
 
 /// The build that is running, if any. Only one runs at a time.
@@ -251,12 +256,15 @@ async fn build_start(
     let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
     let head_sha = workspace::head_sha_of(&workspace_root(&app)?, &repo, number)?;
     let ledger = ledger::Ledger::new(&app_data(&app)?);
+    let home = home(&app)?;
 
     let cancel = runner::Cancel::default();
     {
         let mut slot = running.0.lock().unwrap();
         if slot.is_some() {
-            return Err("Another build is already running. Wait for it or stop it first.".into());
+            return Err(
+                "A build or cleanup is already running. Wait for it or stop it first.".into(),
+            );
         }
         *slot = Some(cancel.clone());
     }
@@ -274,6 +282,7 @@ async fn build_start(
         );
         let job = builder::Job {
             folder: &folder,
+            home: &home,
             repo: &repo,
             number,
             head_sha: &head_sha,
@@ -333,6 +342,71 @@ async fn installed_tools(app: AppHandle) -> Result<Vec<ledger::InstalledTool>, S
     background(move || Ok(ledger.list())).await
 }
 
+/// Shows exactly what cleaning up a project (`repo`) or removing one tool (`tool`, a winget id)
+/// would remove and keep. Changes nothing.
+#[tauri::command]
+async fn cleanup_preview(
+    app: AppHandle,
+    repo: Option<String>,
+    tool: Option<String>,
+) -> Result<cleanup::Preview, String> {
+    let scope = cleanup::Scope::from_parts(repo, tool)?;
+    let ledger = ledger::Ledger::new(&app_data(&app)?);
+    let root = workspace_root(&app)?;
+    let home = home(&app)?;
+    background(move || Ok(cleanup::preview(&scope, &ledger, &root, &home))).await
+}
+
+/// Carries out a cleanup. `tools` and `leftovers` are what the user ticked in the preview.
+/// Sends live output to the window as "cleanup-log" events.
+#[tauri::command]
+async fn cleanup_run(
+    app: AppHandle,
+    running: State<'_, RunningBuild>,
+    repo: Option<String>,
+    tool: Option<String>,
+    tools: Vec<String>,
+    leftovers: Vec<String>,
+) -> Result<cleanup::Report, String> {
+    let scope = cleanup::Scope::from_parts(repo, tool)?;
+    let ledger = ledger::Ledger::new(&app_data(&app)?);
+    let root = workspace_root(&app)?;
+    let home = home(&app)?;
+
+    // Builds and cleanups share one slot, so a tool is never removed while a build uses it.
+    let cancel = runner::Cancel::default();
+    {
+        let mut slot = running.0.lock().unwrap();
+        if slot.is_some() {
+            return Err("A build or cleanup is running. Wait for it to finish first.".into());
+        }
+        *slot = Some(cancel.clone());
+    }
+
+    let outcome = background(move || {
+        let places = cleanup::Places {
+            ledger: &ledger,
+            root: &root,
+            home: &home,
+        };
+        let choices = cleanup::Choices { tools, leftovers };
+        Ok(cleanup::run(
+            &scope,
+            &choices,
+            &places,
+            &mut builder::RealMachine,
+            &cancel,
+            &|line| {
+                let _ = app.emit("cleanup-log", line);
+            },
+        ))
+    })
+    .await;
+
+    *running.0.lock().unwrap() = None;
+    outcome
+}
+
 /// Starts a built app in its own window.
 #[tauri::command]
 async fn target_run(
@@ -387,6 +461,8 @@ pub fn run() {
             build_last_result,
             target_run,
             installed_tools,
+            cleanup_preview,
+            cleanup_run,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

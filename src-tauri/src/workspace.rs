@@ -63,7 +63,7 @@ fn write_note(folder: &Path, note: &Note) -> Result<(), String> {
 }
 
 /// Total size of a folder's files. Links are not followed.
-fn folder_size(folder: &Path) -> u64 {
+pub(crate) fn folder_size(folder: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
     };
@@ -103,7 +103,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Deletes a folder, including git's read-only files (which Windows refuses to delete as-is).
-fn delete_folder(folder: &Path) -> Result<(), String> {
+pub(crate) fn delete_folder(folder: &Path) -> Result<(), String> {
     fn clear_read_only(folder: &Path) {
         let Ok(entries) = fs::read_dir(folder) else {
             return;

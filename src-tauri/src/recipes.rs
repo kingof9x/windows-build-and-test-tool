@@ -287,7 +287,7 @@ pub fn validate(recipe: &Recipe) -> Result<(), String> {
 // ---------- matching a recipe to a project folder ----------
 
 /// Matches a name against a pattern where `*` stands for any run of characters. Ignores case.
-fn wildcard_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, name: &str) -> bool {
     let pattern = pattern.to_lowercase();
     let name = name.to_lowercase();
     let pieces: Vec<&str> = pattern.split('*').collect();
