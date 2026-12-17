@@ -1,5 +1,7 @@
+mod claude;
 mod github;
 mod proc;
+mod recipes;
 mod tools;
 mod workspace;
 
@@ -22,6 +24,12 @@ async fn background<T: Send + 'static>(
 fn workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     Ok(home.join("pr-test-tool"))
+}
+
+/// Where saved recipes are kept (the app's own data folder).
+fn recipe_store(app: &AppHandle) -> Result<recipes::Store, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(recipes::Store::new(&data))
 }
 
 /// Reports which helper programs (git, GitHub CLI, winget, Claude Code) are installed.
@@ -119,6 +127,67 @@ async fn workspace_open_folder(app: AppHandle, repo: String, number: u64) -> Res
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn recipe_list(app: AppHandle) -> Result<Vec<recipes::Recipe>, String> {
+    let store = recipe_store(&app)?;
+    background(move || Ok(store.list())).await
+}
+
+/// The saved recipe that applies to a downloaded pull request, if there is one.
+#[tauri::command]
+async fn recipe_for_workspace(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<Option<recipes::RecipeMatch>, String> {
+    let store = recipe_store(&app)?;
+    let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
+    background(move || Ok(store.find_for(&repo, &folder))).await
+}
+
+/// Asks Claude Code to read a downloaded pull request and write a recipe, then saves it.
+#[tauri::command]
+async fn recipe_analyze(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<recipes::Recipe, String> {
+    let store = recipe_store(&app)?;
+    let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
+    background(move || {
+        let first = claude::analyze(&folder, &repo, None)?;
+        let problem = match store.save_from_claude(first, &repo) {
+            Ok(saved) => return Ok(saved),
+            Err(problem) => problem,
+        };
+        // Tell Claude what was wrong and let it try once more.
+        let second = claude::analyze(&folder, &repo, Some(&problem))?;
+        store.save_from_claude(second, &repo).map_err(|problem| {
+            format!("Claude wrote a recipe twice, but both were rejected: {problem}")
+        })
+    })
+    .await
+}
+
+/// Saves a recipe the user edited as text.
+#[tauri::command]
+async fn recipe_save(app: AppHandle, json: String) -> Result<recipes::Recipe, String> {
+    let store = recipe_store(&app)?;
+    background(move || {
+        let mut recipe: recipes::Recipe =
+            serde_json::from_str(&json).map_err(|e| format!("That isn't a valid recipe: {e}"))?;
+        recipe.source = "edited".into();
+        store.save(recipe)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn recipe_delete(app: AppHandle, id: String) -> Result<(), String> {
+    let store = recipe_store(&app)?;
+    background(move || store.delete(&id)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -135,6 +204,11 @@ pub fn run() {
             workspace_download,
             workspace_remove,
             workspace_open_folder,
+            recipe_list,
+            recipe_for_workspace,
+            recipe_analyze,
+            recipe_save,
+            recipe_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

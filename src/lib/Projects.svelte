@@ -4,7 +4,9 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { timeAgo } from "./time";
+  import RecipePanel from "./RecipePanel.svelte";
   import WorkspaceActions from "./WorkspaceActions.svelte";
+  import { workspaces } from "./workspaces.svelte";
 
   type AuthState =
     | { state: "gh_missing" }
@@ -263,7 +265,7 @@
           {#each prs as pr (pr.number)}
             <article>
               <div class="pr-title">
-                <span class="hint">#{pr.number}</span>
+                <span class="hint number">#{pr.number}</span>
                 <strong>{pr.title}</strong>
                 {#if pr.is_draft}<span class="tag">Draft</span>{/if}
               </div>
@@ -285,6 +287,9 @@
                 </p>
               {/if}
               <WorkspaceActions repo={selected.full_name} number={pr.number} latestSha={pr.head_sha} />
+              {#if workspaces.get(selected.full_name, pr.number)}
+                <RecipePanel repo={selected.full_name} number={pr.number} />
+              {/if}
             </article>
           {/each}
         {/if}
@@ -423,6 +428,9 @@
     gap: 8px;
     align-items: baseline;
     overflow-wrap: anywhere;
+  }
+  .number {
+    white-space: nowrap;
   }
   .branches {
     display: flex;
