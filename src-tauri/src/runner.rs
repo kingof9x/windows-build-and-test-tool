@@ -193,7 +193,9 @@ pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<Child, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         let mut cmd = Command::new("cmd");
-        cmd.raw_arg(format!("/D /S /C \"{command}\""))
+        // Without the CON redirects the program would write to this app's own (invisible)
+        // output instead of the new window, leaving the window blank.
+        cmd.raw_arg(format!("/D /S /C \"({command}) >CON 2>&1 <CON\""))
             .creation_flags(CREATE_NEW_CONSOLE);
         cmd
     };
@@ -206,10 +208,108 @@ pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<Child, String> {
         .map_err(|e| format!("Could not start it: {e}"))
 }
 
+/// Starts a program with no window and leaves it running, passing each line it prints to
+/// `on_line`. Used for servers, whose output is shown inside the app.
+pub fn launch_captured(
+    dir: &Path,
+    command: &str,
+    env: &Env,
+    mut on_line: impl FnMut(&str) + Send + 'static,
+) -> Result<Child, String> {
+    let mut child = shell(command)
+        .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env_remove(NO_CURRENT_DIR)
+        // Colour codes would show up as stray characters in the app.
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start it: {e}"))?;
+    let (sender, receiver) = mpsc::channel();
+    forward_lines(
+        child.stdout.take().expect("stdout was piped"),
+        sender.clone(),
+    );
+    forward_lines(child.stderr.take().expect("stderr was piped"), sender);
+    thread::spawn(move || {
+        for line in receiver {
+            on_line(&strip_colour_codes(&line));
+        }
+    });
+    Ok(child)
+}
+
+/// Removes terminal colour and cursor codes (ESC [ ... letter) from a line.
+fn strip_colour_codes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if code.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_windowless_program_hands_over_what_it_prints() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let mut child = launch_captured(
+            &std::env::temp_dir(),
+            "echo Access token: abc123",
+            &Vec::new(),
+            move |line| seen.lock().unwrap().push(line.to_string()),
+        )
+        .unwrap();
+        child.wait().unwrap();
+        let started = Instant::now();
+        while lines.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*lines.lock().unwrap(), vec!["Access token: abc123"]);
+    }
+
+    /// Opens a window for a moment, so it only runs when asked for. Run it with this test
+    /// program's own output sent to a file: the marker must not turn up in that file,
+    /// because it belongs in the new window.
+    #[test]
+    #[ignore = "opens a window"]
+    fn a_windowed_program_prints_in_its_own_window() {
+        let mut child = launch(
+            &std::env::temp_dir(),
+            "echo WINDOW_MARKER_7391",
+            &Vec::new(),
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn colour_codes_are_removed() {
+        assert_eq!(
+            strip_colour_codes("\u{1b}[32mready\u{1b}[0m on \u{1b}[1;4mport 3000\u{1b}[0m"),
+            "ready on port 3000"
+        );
+        assert_eq!(strip_colour_codes("plain [text]"), "plain [text]");
+    }
 
     fn collect(command: &str, env: &Env) -> (Result<bool, String>, Vec<String>) {
         let mut lines = Vec::new();

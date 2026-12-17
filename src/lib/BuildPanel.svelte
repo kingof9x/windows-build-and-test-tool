@@ -2,7 +2,7 @@
   // Choose which parts to build, see what will be installed, run it, and watch the log.
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { builds, type Plan } from "./buildStore.svelte";
+  import { builds, type PartStatus, type Plan } from "./buildStore.svelte";
   import type { Recipe } from "./recipeStore.svelte";
   import { timeAgo } from "./time";
   import { workspaces } from "./workspaces.svelte";
@@ -93,27 +93,29 @@
     if (logBox) logBox.scrollTop = logBox.scrollHeight;
   });
 
-  /** Parts that Run it started and that are still running. */
-  let runningIds = $state<string[]>([]);
+  /** Parts that Run it started: still running, or ended with output left to read. */
+  let parts = $state<PartStatus[]>([]);
+  const runningIds = $derived(parts.filter((p) => p.running).map((p) => p.id));
+  const outputOf = (id: string) => parts.find((p) => p.id === id)?.output ?? [];
   /** The part that is starting right now, if any. */
   let starting = $state<string | null>(null);
 
   async function refreshRunning() {
     const [forRepo, forNumber] = [repo, number];
     try {
-      const ids = await builds.runningTargets(forRepo, forNumber);
-      if (forRepo === repo && forNumber === number) runningIds = ids;
+      const found = await builds.partStatus(forRepo, forNumber);
+      if (forRepo === repo && forNumber === number) parts = found;
     } catch {
       // Leave the list as it was.
     }
   }
 
-  // Notice when a running part ends on its own, for example when its window is closed.
+  // Pick up new output, and notice when a running part ends on its own.
   $effect(() => {
     void repo;
     void number;
     refreshRunning();
-    const timer = setInterval(refreshRunning, 4000);
+    const timer = setInterval(refreshRunning, 1500);
     return () => clearInterval(timer);
   });
 
@@ -282,15 +284,23 @@
             {/if}
           {/if}
         </div>
-        {#if part && runningIds.includes(target.id) && starting !== target.id}
-          <div class="running">
-            {#if part.url}
+        {#if part && (runningIds.includes(target.id) || outputOf(target.id).length)}
+          {@const isRunning = runningIds.includes(target.id)}
+          <div class="running" class:ended={!isRunning}>
+            {#if !isRunning}
+              <span class="hint">Stopped. This is what it printed:</span>
+            {:else if starting === target.id}
+              <span class="hint">Its output so far:</span>
+            {:else if part.url}
               <span>Running at <code>{part.url}</code></span>
               <button onclick={() => openUrl(part.url ?? "")}>Open</button>
             {:else}
               <span>Running in its own window.</span>
             {/if}
-            {#if part.run_note}<div class="hint">{part.run_note}</div>{/if}
+            {#if part.run_note && isRunning}<div class="hint">{part.run_note}</div>{/if}
+            {#if outputOf(target.id).length}
+              <pre class="log output">{outputOf(target.id).join("\n")}</pre>
+            {/if}
           </div>
         {/if}
       {/each}
@@ -427,8 +437,18 @@
     padding-left: 10px;
     border-left: 2px solid var(--good);
   }
+  .running.ended {
+    border-left-color: var(--border);
+  }
   .running .hint {
     flex-basis: 100%;
+  }
+  .running .output {
+    flex-basis: 100%;
+    max-height: 200px;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
   }
   .running button {
     padding: 4px 10px;

@@ -614,18 +614,26 @@ async fn target_run(
                 url.as_deref().unwrap_or_default()
             ));
         }
-        let child = runner::launch(&dir, &command, &runner::fresh_env())?;
-        running.add(key.clone(), child);
+        // A website has nothing to see in a window of its own, so it runs without one and
+        // its output (addresses, sign-in tokens, errors) is shown in the app instead.
         let Some((host, port)) = address else {
+            running.clear_output(&key);
+            let child = runner::launch(&dir, &command, &runner::fresh_env())?;
+            running.add(key.clone(), child);
             return Ok(Started { url: None });
         };
+        let output = running.new_output(&key);
+        let child = runner::launch_captured(&dir, &command, &runner::fresh_env(), move |line| {
+            output.push(line)
+        })?;
+        running.add(key.clone(), child);
         match apps::wait_until_listening(&host, port, PAGE_WAIT, || running.is_running(&key)) {
             apps::Waited::Ready => Ok(Started { url }),
-            apps::Waited::Ended => Err(format!(
-                "It stopped before its page was ready. To see why, open the folder and run \"{command}\" there by hand."
-            )),
+            apps::Waited::Ended => {
+                Err("It stopped before its page was ready. Its output below should say why.".into())
+            }
             apps::Waited::TimedOut => Err(format!(
-                "It started, but nothing answered at {} after {} seconds. Check its window for errors.",
+                "It started, but nothing answered at {} after {} seconds. Check its output below for errors.",
                 url.unwrap_or_default(),
                 PAGE_WAIT.as_secs()
             )),
@@ -650,22 +658,39 @@ async fn target_stop(
     .await
 }
 
-/// The parts of this pull request that "Run it" started and that are still running.
+/// One part that "Run it" started.
+#[derive(Serialize)]
+struct PartStatus {
+    id: String,
+    running: bool,
+    /// What it has printed, for parts that run without a window of their own.
+    output: Vec<String>,
+}
+
+/// The parts of this pull request that "Run it" started: those still running, and those
+/// that have ended but left output worth reading.
 #[tauri::command]
-fn targets_running(
+fn targets_status(
     app: AppHandle,
     running: State<'_, apps::RunningApps>,
     repo: String,
     number: u64,
-) -> Vec<String> {
+) -> Vec<PartStatus> {
     let Ok((recipe, _)) = recipe_and_folder(&app, &repo, number) else {
         return Vec::new();
     };
     recipe
         .targets
         .iter()
-        .filter(|t| running.is_running(&apps::key(&repo, number, &t.id)))
-        .map(|t| t.id.clone())
+        .map(|t| {
+            let key = apps::key(&repo, number, &t.id);
+            PartStatus {
+                id: t.id.clone(),
+                running: running.is_running(&key),
+                output: running.output(&key),
+            }
+        })
+        .filter(|part| part.running || !part.output.is_empty())
         .collect()
 }
 
@@ -699,7 +724,7 @@ pub fn run() {
             build_last_result,
             target_run,
             target_stop,
-            targets_running,
+            targets_status,
             installed_tools,
             cleanup_preview,
             cleanup_run,
@@ -711,6 +736,11 @@ pub fn run() {
             github_builds,
             github_build_download,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<apps::RunningApps>().stop_all();
+            }
+        });
 }
