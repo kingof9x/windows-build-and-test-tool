@@ -40,6 +40,7 @@
     from_fork: boolean;
     head_owner: string | null;
     head_sha: string;
+    created_at: string;
     updated_at: string;
     url: string;
   };
@@ -59,6 +60,33 @@
   let selected = $state<Repo | null>(null);
   let prs = $state<PullRequest[]>([]);
   let prsLoading = $state(false);
+
+  // How the pull request list is ordered. The choice is remembered between restarts.
+  const SORTS = {
+    number_asc: "Number, oldest first",
+    number_desc: "Number, newest first",
+    created_desc: "Date created, newest first",
+    created_asc: "Date created, oldest first",
+    updated_desc: "Last updated, most recent first",
+  } as const;
+  type SortKey = keyof typeof SORTS;
+  const SORT_STORAGE = "prtt-pr-sort";
+  const savedSort = localStorage.getItem(SORT_STORAGE);
+  let sortKey = $state<SortKey>(savedSort && savedSort in SORTS ? (savedSort as SortKey) : "number_asc");
+  $effect(() => localStorage.setItem(SORT_STORAGE, sortKey));
+
+  const sortedPrs = $derived.by(() => {
+    // GitHub's dates are written so that plain text order is date order.
+    const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    const order: Record<SortKey, (a: PullRequest, b: PullRequest) => number> = {
+      number_asc: (a, b) => a.number - b.number,
+      number_desc: (a, b) => b.number - a.number,
+      created_desc: (a, b) => byText(b.created_at, a.created_at) || b.number - a.number,
+      created_asc: (a, b) => byText(a.created_at, b.created_at) || a.number - b.number,
+      updated_desc: (a, b) => byText(b.updated_at, a.updated_at) || b.number - a.number,
+    };
+    return [...prs].sort(order[sortKey]);
+  });
   let prsError = $state("");
 
   const login = $derived(auth?.state === "signed_in" ? auth.login : "");
@@ -264,7 +292,15 @@
         {:else if prs.length === 0}
           <p class="hint">No open pull requests.</p>
         {:else}
-          {#each prs as pr (pr.number)}
+          <label class="sort hint">
+            Sort by
+            <select bind:value={sortKey}>
+              {#each Object.entries(SORTS) as [key, name] (key)}
+                <option value={key}>{name}</option>
+              {/each}
+            </select>
+          </label>
+          {#each sortedPrs as pr (pr.number)}
             <article>
               <div class="pr-title">
                 <span class="hint number">#{pr.number}</span>
@@ -277,7 +313,7 @@
                 <code>{pr.base_branch}</code>
               </div>
               <div class="hint small">
-                By {pr.author} · Updated {timeAgo(pr.updated_at)}
+                By {pr.author} · Created {timeAgo(pr.created_at)} · Updated {timeAgo(pr.updated_at)}
                 <button class="link" onclick={() => openUrl(pr.url)}>View on GitHub</button>
               </div>
               {#if pr.from_fork || pr.author !== login}
@@ -338,6 +374,20 @@
     flex: 1;
   }
   .repos,
+  .sort {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 2px;
+  }
+  .sort select {
+    padding: 3px 6px;
+    font: inherit;
+    color: var(--text, inherit);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
   .prs {
     overflow: auto;
     min-height: 0;
