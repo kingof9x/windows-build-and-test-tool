@@ -27,3 +27,7 @@ cargo test
 ```
 
 Built with Tauri (Rust core, Svelte UI).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
