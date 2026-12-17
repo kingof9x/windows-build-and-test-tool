@@ -108,6 +108,10 @@
         {@render commands("Build", target.build)}
         {@render commands("Test", target.test)}
         {@render commands("Run", target.run ? [target.run] : [])}
+        {#if target.url}
+          <div class="hint">Then opens <code>{target.url}</code> in your browser.</div>
+        {/if}
+        {#if target.run_note}<div class="hint">{target.run_note}</div>{/if}
       </div>
     {/each}
 

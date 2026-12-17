@@ -1,3 +1,4 @@
+mod apps;
 mod builder;
 mod claude;
 mod cleanup;
@@ -564,14 +565,25 @@ async fn cleanup_run(
     outcome
 }
 
-/// Starts a built app in its own window.
+/// What "Run it" started.
+#[derive(Serialize)]
+struct Started {
+    /// The page to open, when the part is a website and its page is ready.
+    url: Option<String>,
+}
+
+/// How long a website gets to start answering before the app stops waiting.
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Starts a built app in its own window. For a website, waits until its page answers.
 #[tauri::command]
 async fn target_run(
     app: AppHandle,
     repo: String,
     number: u64,
     target: String,
-) -> Result<(), String> {
+) -> Result<Started, String> {
+    let key = apps::key(&repo, number, &target);
     let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
     let target = recipe
         .targets
@@ -587,7 +599,74 @@ async fn target_run(
     } else {
         folder.join(&target.working_dir)
     };
-    background(move || runner::launch(&dir, &command, &runner::fresh_env())).await
+    let url = target.url.clone();
+    let address = url.as_deref().and_then(apps::local_address);
+    background(move || {
+        let running = app.state::<apps::RunningApps>();
+        if running.is_running(&key) {
+            return Err("This is already running. Stop it first.".to_string());
+        }
+        if let Some((host, port)) = &address
+            && apps::is_listening(host, *port)
+        {
+            return Err(format!(
+                "Something is already running at {}. Stop it first: it may be another pull request's copy, or a command window left open from earlier.",
+                url.as_deref().unwrap_or_default()
+            ));
+        }
+        let child = runner::launch(&dir, &command, &runner::fresh_env())?;
+        running.add(key.clone(), child);
+        let Some((host, port)) = address else {
+            return Ok(Started { url: None });
+        };
+        match apps::wait_until_listening(&host, port, PAGE_WAIT, || running.is_running(&key)) {
+            apps::Waited::Ready => Ok(Started { url }),
+            apps::Waited::Ended => Err(format!(
+                "It stopped before its page was ready. To see why, open the folder and run \"{command}\" there by hand."
+            )),
+            apps::Waited::TimedOut => Err(format!(
+                "It started, but nothing answered at {} after {} seconds. Check its window for errors.",
+                url.unwrap_or_default(),
+                PAGE_WAIT.as_secs()
+            )),
+        }
+    })
+    .await
+}
+
+/// Stops a part that was started with "Run it".
+#[tauri::command]
+async fn target_stop(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    target: String,
+) -> Result<(), String> {
+    background(move || {
+        app.state::<apps::RunningApps>()
+            .stop(&apps::key(&repo, number, &target));
+        Ok(())
+    })
+    .await
+}
+
+/// The parts of this pull request that "Run it" started and that are still running.
+#[tauri::command]
+fn targets_running(
+    app: AppHandle,
+    running: State<'_, apps::RunningApps>,
+    repo: String,
+    number: u64,
+) -> Vec<String> {
+    let Ok((recipe, _)) = recipe_and_folder(&app, &repo, number) else {
+        return Vec::new();
+    };
+    recipe
+        .targets
+        .iter()
+        .filter(|t| running.is_running(&apps::key(&repo, number, &t.id)))
+        .map(|t| t.id.clone())
+        .collect()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -595,6 +674,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RunningBuild::default())
+        .manage(apps::RunningApps::default())
         .invoke_handler(tauri::generate_handler![
             check_tools,
             github_auth_state,
@@ -618,6 +698,8 @@ pub fn run() {
             build_stop,
             build_last_result,
             target_run,
+            target_stop,
+            targets_running,
             installed_tools,
             cleanup_preview,
             cleanup_run,

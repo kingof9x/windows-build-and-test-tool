@@ -24,6 +24,10 @@ export type Target = {
   build: string[];
   test: string[];
   run: string | null;
+  /** For a website: the address to open once it is running. */
+  url?: string | null;
+  /** How to use the running app. */
+  run_note?: string | null;
   output: string | null;
   default: boolean;
 };
