@@ -3,7 +3,7 @@
 use crate::proc::hidden;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -111,7 +111,7 @@ impl Cancel {
     }
 }
 
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(windows)]
     let _ = hidden("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -187,7 +187,7 @@ pub fn run(
 }
 
 /// Starts a program in its own visible window and leaves it running.
-pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<(), String> {
+pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<Child, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -203,7 +203,6 @@ pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<(), String> {
         .envs(env.iter().map(|(k, v)| (k, v)))
         .env_remove(NO_CURRENT_DIR)
         .spawn()
-        .map(|_| ())
         .map_err(|e| format!("Could not start it: {e}"))
 }
 

@@ -107,6 +107,12 @@ pub struct Target {
     /// Command that starts the built app, if there is one.
     #[serde(default)]
     pub run: Option<String>,
+    /// For a part that is a website: the address on this computer to open once it is running.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// A short note on how to use the running app (where to sign in, what to look at).
+    #[serde(default)]
+    pub run_note: Option<String>,
     /// Where the built app ends up, relative to the repo root.
     #[serde(default)]
     pub output: Option<String>,
@@ -274,6 +280,25 @@ pub fn validate(recipe: &Recipe) -> Result<(), String> {
         check_commands(&what, &target.test)?;
         if let Some(run) = &target.run {
             check_commands(&what, std::slice::from_ref(run))?;
+        }
+        if let Some(url) = &target.url {
+            if target.run.is_none() {
+                return Err(format!(
+                    "{what} has an address to open but no command that starts it."
+                ));
+            }
+            if crate::apps::local_address(url).is_none() {
+                return Err(format!(
+                    "{what}: the address \"{url}\" must be on this computer, written like \"http://127.0.0.1:3000/\"."
+                ));
+            }
+        }
+        if target
+            .run_note
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > 600)
+        {
+            return Err(format!("{what}: the note on how to use it is too long."));
         }
         if let Some(missing) = target.tools.iter().find(|id| !tool_ids.contains(id)) {
             return Err(format!(
@@ -526,6 +551,40 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_website_part_needs_a_local_address_and_a_run_command() {
+        let mut recipe = sample();
+        recipe.targets[0].run = Some("npm start".into());
+        recipe.targets[0].url = Some("http://127.0.0.1:4747/workbench/".into());
+        recipe.targets[0].run_note = Some("The token is in server/data/token.txt.".into());
+        assert_eq!(validate(&recipe), Ok(()));
+
+        recipe.targets[0].url = Some("https://example.com/".into());
+        assert!(validate(&recipe).unwrap_err().contains("on this computer"));
+
+        recipe.targets[0].url = Some("http://localhost:3000/".into());
+        recipe.targets[0].run = None;
+        assert!(
+            validate(&recipe)
+                .unwrap_err()
+                .contains("no command that starts it")
+        );
+    }
+
+    #[test]
+    fn older_recipes_without_an_address_still_load() {
+        let json = serde_json::to_string(&sample()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for target in value["targets"].as_array_mut().unwrap() {
+            let fields = target.as_object_mut().unwrap();
+            fields.remove("url");
+            fields.remove("run_note");
+        }
+        let recipe: Recipe = serde_json::from_value(value).unwrap();
+        assert_eq!(recipe.targets[0].url, None);
+        assert_eq!(validate(&recipe), Ok(()));
     }
 
     pub(crate) fn sample() -> Recipe {

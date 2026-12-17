@@ -115,8 +115,18 @@ class Builds {
     await invoke("build_stop");
   }
 
+  /** Starts a part. For a website this waits until its page answers and returns the address. */
   runTarget(repo: string, number: number, target: string) {
-    return invoke("target_run", { repo, number, target });
+    return invoke<{ url: string | null }>("target_run", { repo, number, target });
+  }
+
+  stopTarget(repo: string, number: number, target: string) {
+    return invoke("target_stop", { repo, number, target });
+  }
+
+  /** Ids of the parts that Run it started and that are still running. */
+  runningTargets(repo: string, number: number) {
+    return invoke<string[]>("targets_running", { repo, number });
   }
 
   /** Call once at startup. Returns a function that stops listening. */

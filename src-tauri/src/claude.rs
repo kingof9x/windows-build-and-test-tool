@@ -65,6 +65,8 @@ Reply with ONE JSON object and nothing else (no code fence, no commentary), in t
       "build": ["commands that build it; prefer fast debug builds over release builds; empty if nothing needs building"],
       "test": ["commands that run its automated tests; empty if there are none"],
       "run": "command that starts the built app, or null",
+      "url": "only if the run command starts a website or web server: the address to open in a browser once it is running, e.g. http://127.0.0.1:3000/ ; otherwise null",
+      "run_note": "one or two plain sentences on how to use the running app, e.g. where its sign-in token or first-run password is found; or null",
       "output": "where the built app ends up, relative to the repo root, or null",
       "default": true
     }}
@@ -79,6 +81,7 @@ Rules:
 - Each command is a single line run with {shell} in the target's working_dir. Do not chain commands with && or ; — use separate entries.
 - Use lowercase letters, digits and dashes for every id.
 - Every target needs at least one build or test command.
+- "url" must be an http address on this computer (localhost or 127.0.0.1) with the port the project really uses by default; read the code or README to find it. Point it at the page a tester should see first.
 - If you are unsure about something, say so in "notes" rather than guessing silently.{retry}"#
     )
 }

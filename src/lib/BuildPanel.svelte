@@ -1,6 +1,7 @@
 <script lang="ts">
   // Choose which parts to build, see what will be installed, run it, and watch the log.
   import { invoke } from "@tauri-apps/api/core";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import { builds, type Plan } from "./buildStore.svelte";
   import type { Recipe } from "./recipeStore.svelte";
   import { timeAgo } from "./time";
@@ -92,13 +93,52 @@
     if (logBox) logBox.scrollTop = logBox.scrollHeight;
   });
 
+  /** Parts that Run it started and that are still running. */
+  let runningIds = $state<string[]>([]);
+  /** The part that is starting right now, if any. */
+  let starting = $state<string | null>(null);
+
+  async function refreshRunning() {
+    const [forRepo, forNumber] = [repo, number];
+    try {
+      const ids = await builds.runningTargets(forRepo, forNumber);
+      if (forRepo === repo && forNumber === number) runningIds = ids;
+    } catch {
+      // Leave the list as it was.
+    }
+  }
+
+  // Notice when a running part ends on its own, for example when its window is closed.
+  $effect(() => {
+    void repo;
+    void number;
+    refreshRunning();
+    const timer = setInterval(refreshRunning, 4000);
+    return () => clearInterval(timer);
+  });
+
   async function run(target: string) {
     runError = "";
+    starting = target;
     try {
-      await builds.runTarget(repo, number, target);
+      const started = await builds.runTarget(repo, number, target);
+      if (started.url) await openUrl(started.url);
+    } catch (e) {
+      runError = String(e);
+    } finally {
+      starting = null;
+      await refreshRunning();
+    }
+  }
+
+  async function stop(target: string) {
+    runError = "";
+    try {
+      await builds.stopTarget(repo, number, target);
     } catch (e) {
       runError = String(e);
     }
+    await refreshRunning();
   }
 
   const icons = { pending: "○", running: "◐", ok: "✓", failed: "✗", skipped: "–" };
@@ -221,6 +261,7 @@
         </div>
       {/if}
       {#each result.targets as target (target.id)}
+        {@const part = recipe.targets.find((t) => t.id === target.id)}
         <div class="outcome">
           <span class={target.outcome}>{outcomeWords[target.outcome]}</span>
           {target.name}
@@ -228,10 +269,30 @@
             <span class="hint">(built; it has no automated tests)</span>
           {/if}
           {#if target.detail}<span class="hint">{target.detail}</span>{/if}
-          {#if target.outcome === "passed" && recipe.targets.find((t) => t.id === target.id)?.run}
-            <button onclick={() => run(target.id)}>Run it</button>
+          {#if target.outcome === "passed" && part?.run}
+            {#if starting === target.id}
+              <span class="hint">
+                {part.url ? "Starting… waiting for its page to be ready" : "Starting…"}
+              </span>
+              <button onclick={() => stop(target.id)}>Stop</button>
+            {:else if runningIds.includes(target.id)}
+              <button onclick={() => stop(target.id)}>Stop</button>
+            {:else}
+              <button onclick={() => run(target.id)} disabled={starting !== null}>Run it</button>
+            {/if}
           {/if}
         </div>
+        {#if part && runningIds.includes(target.id) && starting !== target.id}
+          <div class="running">
+            {#if part.url}
+              <span>Running at <code>{part.url}</code></span>
+              <button onclick={() => openUrl(part.url ?? "")}>Open</button>
+            {:else}
+              <span>Running in its own window.</span>
+            {/if}
+            {#if part.run_note}<div class="hint">{part.run_note}</div>{/if}
+          </div>
+        {/if}
       {/each}
       {#if runError}<p class="error">{runError}</p>{/if}
     </div>
@@ -356,6 +417,22 @@
   }
   .result.pass {
     border-left-color: var(--good);
+  }
+  .running {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+    margin: 0 0 4px 12px;
+    padding-left: 10px;
+    border-left: 2px solid var(--good);
+  }
+  .running .hint {
+    flex-basis: 100%;
+  }
+  .running button {
+    padding: 4px 10px;
+    font-size: 13px;
   }
   .outcome {
     display: flex;
