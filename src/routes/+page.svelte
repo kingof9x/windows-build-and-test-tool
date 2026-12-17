@@ -1,42 +1,16 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
-  import { onMount } from "svelte";
-
-  type ToolStatus = {
-    id: string;
-    name: string;
-    purpose: string;
-    installed: boolean;
-    version: string | null;
-  };
+  import Projects from "$lib/Projects.svelte";
+  import Setup from "$lib/Setup.svelte";
 
   const sections = ["Projects", "Environments", "Storage", "Setup"] as const;
   type Section = (typeof sections)[number];
 
-  const comingSoon: Record<Exclude<Section, "Setup">, string> = {
-    Projects: "Your GitHub repos and their open pull requests will appear here.",
+  const comingSoon: Partial<Record<Section, string>> = {
     Environments: "Dev tools this app has installed, and one-click cleanup, will appear here.",
     Storage: "GitHub artifact storage per repo, and bulk cleanup, will appear here.",
   };
 
-  let current = $state<Section>("Setup");
-  let tools = $state<ToolStatus[]>([]);
-  let loading = $state(true);
-  let error = $state("");
-
-  async function refresh() {
-    loading = true;
-    error = "";
-    try {
-      tools = await invoke<ToolStatus[]>("check_tools");
-    } catch (e) {
-      error = String(e);
-    } finally {
-      loading = false;
-    }
-  }
-
-  onMount(refresh);
+  let current = $state<Section>("Projects");
 </script>
 
 <div class="app">
@@ -50,48 +24,97 @@
   </nav>
 
   <main>
-    <h2>{current}</h2>
+    <!-- Projects stays loaded so switching sections doesn't refetch everything. -->
+    <div class="page" hidden={current !== "Projects"}><Projects /></div>
     {#if current === "Setup"}
-      <p class="hint">Programs this app relies on, checked on this computer.</p>
-      {#if error}
-        <p class="error">Could not check tools: {error}</p>
-      {/if}
-      <table>
-        <tbody>
-          {#each tools as tool (tool.id)}
-            <tr>
-              <td class="status" class:ok={tool.installed}>{tool.installed ? "✓" : "✗"}</td>
-              <td><strong>{tool.name}</strong><br /><span class="hint">{tool.purpose}</span></td>
-              <td class="version">{tool.installed ? tool.version : "Not installed"}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-      <button class="primary" onclick={refresh} disabled={loading}>
-        {loading ? "Checking…" : "Check again"}
-      </button>
-    {:else}
-      <p class="hint">{comingSoon[current]}</p>
+      <div class="page"><Setup /></div>
+    {:else if current !== "Projects"}
+      <div class="page">
+        <h2>{current}</h2>
+        <p class="hint">{comingSoon[current]}</p>
+      </div>
     {/if}
   </main>
 </div>
 
 <style>
+  :global(:root) {
+    --text: #1f2328;
+    --bg: #ffffff;
+    --panel: #f6f8fa;
+    --border: #d1d9e0;
+    --hover: #eaeef2;
+    --selected: #dde3ea;
+    --muted: #59636e;
+    --accent: #1f6feb;
+    --accent-text: #0969da;
+    --good: #1a7f37;
+    --bad: #b3261e;
+    --warn-bg: #fff8c5;
+    --warn-text: #6f4e00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(:root) {
+      --text: #e6edf3;
+      --bg: #0d1117;
+      --panel: #151b23;
+      --border: #3d444d;
+      --hover: #212830;
+      --selected: #2a313c;
+      --muted: #9198a1;
+      --accent: #1f6feb;
+      --accent-text: #4493f8;
+      --good: #3fb950;
+      --bad: #f85149;
+      --warn-bg: #3a2d00;
+      --warn-text: #e3b341;
+    }
+  }
   :global(body) {
     margin: 0;
     font-family: "Segoe UI", system-ui, sans-serif;
     font-size: 14px;
-    color: #1f2328;
-    background: #ffffff;
+    color: var(--text);
+    background: var(--bg);
+  }
+  :global(h2) {
+    margin: 0 0 6px;
+    font-size: 20px;
+  }
+  :global(.hint) {
+    color: var(--muted);
+  }
+  :global(.error) {
+    color: var(--bad);
+    white-space: pre-wrap;
+  }
+  :global(button) {
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  :global(button.primary) {
+    padding: 8px 16px;
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #fff;
+  }
+  :global(button:disabled) {
+    opacity: 0.6;
+    cursor: default;
   }
   .app {
     display: grid;
-    grid-template-columns: 190px 1fr;
+    grid-template-columns: 170px 1fr;
     height: 100vh;
   }
   nav {
-    background: #f6f8fa;
-    border-right: 1px solid #d1d9e0;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
     padding: 16px 10px;
     display: flex;
     flex-direction: column;
@@ -106,99 +129,27 @@
     border: 0;
     background: transparent;
     padding: 8px 10px;
-    border-radius: 6px;
-    font: inherit;
-    color: inherit;
-    cursor: pointer;
   }
   nav button:hover {
-    background: #eaeef2;
+    background: var(--hover);
   }
   nav button.active {
-    background: #dde3ea;
+    background: var(--selected);
     font-weight: 600;
   }
   main {
-    padding: 24px 32px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .page {
+    box-sizing: border-box;
+    height: 100%;
+    padding: 20px 28px;
     overflow: auto;
+    display: flex;
+    flex-direction: column;
   }
-  h2 {
-    margin: 0 0 6px;
-    font-size: 20px;
-  }
-  .hint {
-    color: #59636e;
-  }
-  .error {
-    color: #b3261e;
-  }
-  table {
-    border-collapse: collapse;
-    margin: 16px 0;
-    width: 100%;
-    max-width: 620px;
-  }
-  td {
-    padding: 10px 8px;
-    border-bottom: 1px solid #d1d9e0;
-    vertical-align: middle;
-  }
-  .status {
-    width: 24px;
-    font-size: 16px;
-    color: #b3261e;
-  }
-  .status.ok {
-    color: #1a7f37;
-  }
-  .version {
-    text-align: right;
-    font-family: Consolas, monospace;
-    color: #59636e;
-  }
-  .primary {
-    padding: 8px 16px;
-    border-radius: 6px;
-    border: 1px solid #1f6feb;
-    background: #1f6feb;
-    color: #fff;
-    font: inherit;
-    cursor: pointer;
-  }
-  .primary:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-  @media (prefers-color-scheme: dark) {
-    :global(body) {
-      color: #e6edf3;
-      background: #0d1117;
-    }
-    nav {
-      background: #151b23;
-      border-color: #3d444d;
-    }
-    nav button:hover {
-      background: #212830;
-    }
-    nav button.active {
-      background: #2a313c;
-    }
-    td {
-      border-color: #3d444d;
-    }
-    .hint,
-    .version {
-      color: #9198a1;
-    }
-    .status {
-      color: #f85149;
-    }
-    .status.ok {
-      color: #3fb950;
-    }
-    .error {
-      color: #f85149;
-    }
+  .page[hidden] {
+    display: none;
   }
 </style>
