@@ -7,14 +7,12 @@
   import Recipes from "$lib/Recipes.svelte";
   import { recipes } from "$lib/recipeStore.svelte";
   import Setup from "$lib/Setup.svelte";
+  import Storage from "$lib/Storage.svelte";
+  import { storage } from "$lib/storageStore.svelte";
   import { workspaces } from "$lib/workspaces.svelte";
 
   const sections = ["Projects", "Environments", "Recipes", "Storage", "Setup"] as const;
   type Section = (typeof sections)[number];
-
-  const comingSoon: Partial<Record<Section, string>> = {
-    Storage: "GitHub artifact storage per repo, and bulk cleanup, will appear here.",
-  };
 
   let current = $state<Section>("Projects");
 
@@ -23,7 +21,9 @@
     const stopBuilds = builds.start_listening();
     const stopWorkspaces = workspaces.start();
     const stopCleanup = cleanup.start();
+    const stopStorage = storage.start();
     return () => {
+      stopStorage();
       stopCleanup();
       stopBuilds();
       stopWorkspaces();
@@ -50,11 +50,8 @@
       <div class="page"><Environments /></div>
     {:else if current === "Recipes"}
       <div class="page"><Recipes /></div>
-    {:else if current !== "Projects"}
-      <div class="page">
-        <h2>{current}</h2>
-        <p class="hint">{comingSoon[current]}</p>
-      </div>
+    {:else if current === "Storage"}
+      <div class="page"><Storage /></div>
     {/if}
   </main>
 </div>

@@ -4,6 +4,8 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { timeAgo } from "./time";
+  import GithubBuilds from "./GithubBuilds.svelte";
+  import MergePanel from "./MergePanel.svelte";
   import RecipePanel from "./RecipePanel.svelte";
   import WorkspaceActions from "./WorkspaceActions.svelte";
   import { workspaces } from "./workspaces.svelte";
@@ -289,7 +291,16 @@
               <WorkspaceActions repo={selected.full_name} number={pr.number} latestSha={pr.head_sha} />
               {#if workspaces.get(selected.full_name, pr.number)}
                 <RecipePanel repo={selected.full_name} number={pr.number} />
+                <GithubBuilds repo={selected.full_name} number={pr.number} />
               {/if}
+              <MergePanel
+                repo={selected.full_name}
+                number={pr.number}
+                onMerged={() => {
+                  if (selected) selectRepo(selected);
+                  loadRepos();
+                }}
+              />
             </article>
           {/each}
         {/if}

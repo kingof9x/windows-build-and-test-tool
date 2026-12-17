@@ -3,9 +3,11 @@ mod claude;
 mod cleanup;
 mod github;
 mod ledger;
+mod merge;
 mod proc;
 mod recipes;
 mod runner;
+mod storage;
 mod tools;
 mod workspace;
 
@@ -217,6 +219,34 @@ fn recipe_and_folder(
     Ok((found.recipe, folder))
 }
 
+/// Drops ticked parts that aren't in this pull request; an error if none are left.
+fn only_present(
+    recipe: &recipes::Recipe,
+    folder: &std::path::Path,
+    targets: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let present = builder::present_targets(recipe, folder);
+    let kept: Vec<String> = targets
+        .into_iter()
+        .filter(|t| present.contains(t))
+        .collect();
+    if kept.is_empty() {
+        return Err("None of the ticked parts are in this pull request.".into());
+    }
+    Ok(kept)
+}
+
+/// The recipe parts whose folder exists in this downloaded pull request.
+#[tauri::command]
+async fn build_parts_present(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<Vec<String>, String> {
+    let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    Ok(builder::present_targets(&recipe, &folder))
+}
+
 /// Checks which tools are installed and lists the steps a build would run.
 #[tauri::command]
 async fn build_plan(
@@ -225,7 +255,8 @@ async fn build_plan(
     number: u64,
     targets: Vec<String>,
 ) -> Result<builder::Plan, String> {
-    let (recipe, _) = recipe_and_folder(&app, &repo, number)?;
+    let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    let targets = only_present(&recipe, &folder, targets)?;
     background(move || builder::plan_for(&recipe, &targets)).await
 }
 
@@ -254,6 +285,7 @@ async fn build_start(
     targets: Vec<String>,
 ) -> Result<builder::BuildResult, String> {
     let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    let targets = only_present(&recipe, &folder, targets)?;
     let head_sha = workspace::head_sha_of(&workspace_root(&app)?, &repo, number)?;
     let ledger = ledger::Ledger::new(&app_data(&app)?);
     let home = home(&app)?;
@@ -329,10 +361,135 @@ async fn build_last_result(
     repo: String,
     number: u64,
 ) -> Result<Option<builder::BuildResult>, String> {
-    let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
-    Ok(std::fs::read_to_string(workspace::result_path(&folder))
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok()))
+    Ok(last_result(&app, &repo, number))
+}
+
+/// The saved result of the last local build, or None if there is no download or no build yet.
+fn last_result(app: &AppHandle, repo: &str, number: u64) -> Option<builder::BuildResult> {
+    let folder = workspace::folder_of(&workspace_root(app).ok()?, repo, number).ok()?;
+    let json = std::fs::read_to_string(workspace::result_path(&folder)).ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+/// What the merge panel shows: whether this commit passed a local build, the merge types the
+/// repo allows, and anything stopping GitHub from merging it.
+#[tauri::command]
+async fn merge_info(app: AppHandle, repo: String, number: u64) -> Result<merge::Info, String> {
+    let result = last_result(&app, &repo, number);
+    background(move || merge::info(&repo, number, result.as_ref())).await
+}
+
+/// Merges a pull request. Refused unless `expected_sha` passed a local build, or the user
+/// confirmed merging anyway.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn merge_pr(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    method: merge::Method,
+    skip_ci: bool,
+    delete_branch: bool,
+    expected_sha: String,
+    allow_unbuilt: bool,
+) -> Result<(), String> {
+    let result = last_result(&app, &repo, number);
+    let request = merge::Request {
+        repo,
+        number,
+        method,
+        skip_ci,
+        delete_branch,
+        expected_sha,
+        allow_unbuilt,
+    };
+    background(move || merge::merge(&request, result.as_ref())).await
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Counts the build artifacts each repo stores on GitHub, largest first.
+/// Sends a "storage-progress" event as each repo is checked.
+#[tauri::command]
+async fn storage_scan(
+    app: AppHandle,
+    repos: Vec<String>,
+) -> Result<Vec<storage::RepoUsage>, String> {
+    background(move || {
+        Ok(storage::scan(&repos, &|usage| {
+            let _ = app.emit("storage-progress", &usage.repo);
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn storage_artifacts(repo: String) -> Result<Vec<storage::Artifact>, String> {
+    background(move || storage::list_artifacts(&repo)).await
+}
+
+#[derive(Clone, Serialize)]
+struct DeleteProgress<'a> {
+    repo: &'a str,
+    done: usize,
+    total: usize,
+}
+
+/// Deletes a repo's artifacts: all of them, or only those at least `older_than_days` old.
+#[tauri::command]
+async fn storage_delete(
+    app: AppHandle,
+    repo: String,
+    older_than_days: Option<u32>,
+) -> Result<storage::DeleteReport, String> {
+    background(move || {
+        storage::delete(&repo, older_than_days, now_secs(), &|done, total| {
+            let _ = app.emit(
+                "storage-delete-progress",
+                DeleteProgress {
+                    repo: &repo,
+                    done,
+                    total,
+                },
+            );
+        })
+    })
+    .await
+}
+
+/// The files GitHub itself built for the commit of a downloaded pull request.
+#[tauri::command]
+async fn github_builds(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<Vec<storage::Artifact>, String> {
+    let head_sha = workspace::head_sha_of(&workspace_root(&app)?, &repo, number)?;
+    background(move || storage::builds_for_commit(&repo, &head_sha)).await
+}
+
+/// Downloads one of GitHub's builds into the pull request's folder and opens that folder.
+#[tauri::command]
+async fn github_build_download(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    artifact_id: u64,
+) -> Result<String, String> {
+    let root = workspace_root(&app)?;
+    let folder = workspace::folder_of(&root, &repo, number)?;
+    let head_sha = workspace::head_sha_of(&root, &repo, number)?;
+    let opener = app.clone();
+    let target =
+        background(move || storage::download_build(&repo, &head_sha, artifact_id, &folder)).await?;
+    let _ = opener
+        .opener()
+        .open_path(target.to_string_lossy(), None::<&str>);
+    Ok(target.to_string_lossy().into_owned())
 }
 
 /// Dev tools this app installed itself.
@@ -455,6 +612,7 @@ pub fn run() {
             recipe_analyze,
             recipe_save,
             recipe_delete,
+            build_parts_present,
             build_plan,
             build_start,
             build_stop,
@@ -463,6 +621,13 @@ pub fn run() {
             installed_tools,
             cleanup_preview,
             cleanup_run,
+            merge_info,
+            merge_pr,
+            storage_scan,
+            storage_artifacts,
+            storage_delete,
+            github_builds,
+            github_build_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

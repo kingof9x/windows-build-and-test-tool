@@ -34,7 +34,7 @@ fn gh_program() -> Option<PathBuf> {
 }
 
 /// Runs `gh` and returns what it printed, or its error message.
-fn gh(args: &[&str]) -> Result<String, String> {
+pub(crate) fn gh(args: &[&str]) -> Result<String, String> {
     gh_in(None, args)
 }
 
