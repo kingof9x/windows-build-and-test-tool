@@ -1,5 +1,6 @@
 <script lang="ts">
   // The recipe for one downloaded pull request: shows the saved one, or asks Claude for one.
+  import BuildPanel from "./BuildPanel.svelte";
   import RecipeView from "./RecipeView.svelte";
   import { recipes, type RecipeMatch } from "./recipeStore.svelte";
 
@@ -70,6 +71,9 @@
         {/snippet}
       </RecipeView>
     {/if}
+    {#key match.recipe.id + match.recipe.updated_at}
+      <BuildPanel {repo} {number} recipe={match.recipe} />
+    {/key}
   {/if}
   {#if error}<p class="error">{error}</p>{/if}
 </div>

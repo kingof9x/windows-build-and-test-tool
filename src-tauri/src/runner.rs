@@ -1,0 +1,328 @@
+//! Runs shell commands with live output, a fresh view of installed programs, and a stop button.
+
+use crate::proc::hidden;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+/// Environment variables as (name, value) pairs.
+pub type Env = Vec<(String, String)>;
+
+/// A command line run through the system shell (cmd.exe on Windows, sh elsewhere).
+fn shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = hidden("cmd");
+        // raw_arg: cmd.exe has its own quoting rules, so the line is passed through untouched.
+        cmd.raw_arg(format!("/D /S /C \"{command}\""));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = hidden("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+/// The environment a newly opened terminal would get.
+///
+/// A running program keeps the environment it started with, so tools installed a moment ago
+/// would be invisible without this.
+pub fn fresh_env() -> Env {
+    #[cfg(windows)]
+    {
+        const SCRIPT: &str = "$m=[Environment]::GetEnvironmentVariables('Machine');\
+            $u=[Environment]::GetEnvironmentVariables('User');\
+            foreach($k in $m.Keys){if($k -ne 'Path'){\"$k=$($m[$k])\"}};\
+            foreach($k in $u.Keys){if($k -ne 'Path'){\"$k=$($u[$k])\"}};\
+            \"Path=$($m['Path']);$($u['Path'])\"";
+        let output = hidden("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .stdin(Stdio::null())
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim_end().split_once('='))
+            // These describe the account running the command, not installed software.
+            .filter(|(name, _)| {
+                !matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "USERNAME" | "TEMP" | "TMP"
+                )
+            })
+            .map(|(name, value)| {
+                if name == "Path" {
+                    // Keep anything the app was started with after the freshly read entries.
+                    (name.to_string(), format!("{value};{current_path}"))
+                } else {
+                    (name.to_string(), value.to_string())
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// True if the command runs and succeeds. Used for "is this tool installed?" checks.
+pub fn succeeds(command: &str, env: &Env) -> bool {
+    shell(command)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Lets another thread stop whatever command is running.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    stopped: Arc<AtomicBool>,
+    running_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl Cancel {
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Stops the running command and everything it started.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.running_pid.lock().unwrap() {
+            kill_tree(pid);
+        }
+    }
+}
+
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    let _ = hidden("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(not(windows))]
+    let _ = hidden("kill").args(["-9", &pid.to_string()]).status();
+}
+
+/// Reads a program's output and forwards it one line at a time.
+fn forward_lines(source: impl Read + Send + 'static, lines: mpsc::Sender<String>) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(source);
+        let mut buffer = Vec::new();
+        while reader.read_until(b'\n', &mut buffer).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&buffer);
+            // Progress bars redraw one line with carriage returns; keep only the final state.
+            let line = text
+                .trim_end_matches(['\r', '\n'])
+                .rsplit('\r')
+                .next()
+                .unwrap_or("");
+            let shortened: String = line.chars().take(2000).collect();
+            if lines.send(shortened).is_err() {
+                break;
+            }
+            buffer.clear();
+        }
+    });
+}
+
+/// Runs a command in `dir`, passing each line of output to `on_line` as it appears.
+/// Returns Ok(true) if it succeeded, Ok(false) if it failed, Err if it couldn't start.
+pub fn run(
+    dir: &Path,
+    command: &str,
+    env: &Env,
+    cancel: &Cancel,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<bool, String> {
+    if cancel.is_stopped() {
+        return Ok(false);
+    }
+    let mut child = shell(command)
+        .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start the command: {e}"))?;
+    *cancel.running_pid.lock().unwrap() = Some(child.id());
+    // Stop may have been pressed between the check above and the pid being recorded.
+    if cancel.is_stopped() {
+        kill_tree(child.id());
+    }
+
+    let (sender, receiver) = mpsc::channel();
+    forward_lines(
+        child.stdout.take().expect("stdout was piped"),
+        sender.clone(),
+    );
+    forward_lines(child.stderr.take().expect("stderr was piped"), sender);
+    for line in receiver {
+        on_line(&line);
+    }
+
+    let status = child.wait().map_err(|e| e.to_string());
+    *cancel.running_pid.lock().unwrap() = None;
+    Ok(status?.success() && !cancel.is_stopped())
+}
+
+/// Starts a program in its own visible window and leaves it running.
+pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/D /S /C \"{command}\""))
+            .creation_flags(CREATE_NEW_CONSOLE);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = shell(command);
+    cmd.current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not start it: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn collect(command: &str, env: &Env) -> (Result<bool, String>, Vec<String>) {
+        let mut lines = Vec::new();
+        let result = run(
+            &std::env::temp_dir(),
+            command,
+            env,
+            &Cancel::default(),
+            &mut |line| lines.push(line.to_string()),
+        );
+        (result, lines)
+    }
+
+    #[test]
+    fn captures_output_and_success() {
+        let (result, lines) = collect("echo hello world", &Vec::new());
+        assert_eq!(result, Ok(true));
+        assert_eq!(lines, vec!["hello world"]);
+    }
+
+    #[test]
+    fn reports_failure_and_error_output() {
+        let (result, lines) = collect("echo oops 1>&2 & exit 3", &Vec::new());
+        assert_eq!(result, Ok(false));
+        assert_eq!(
+            lines.iter().map(|l| l.trim()).collect::<Vec<_>>(),
+            vec!["oops"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_program_is_a_failure_not_a_crash() {
+        let (result, lines) = collect("definitely-not-a-real-program-xyz", &Vec::new());
+        assert_eq!(result, Ok(false));
+        assert!(
+            !lines.is_empty(),
+            "the shell's error message should be shown"
+        );
+    }
+
+    #[test]
+    fn commands_with_quotes_work() {
+        let (result, lines) = collect("echo \"a b\" && echo second", &Vec::new());
+        assert_eq!(result, Ok(true));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("a b"));
+    }
+
+    #[test]
+    fn passes_environment_variables() {
+        let env = vec![("PRTT_TEST_VALUE".to_string(), "from-env".to_string())];
+        let command = if cfg!(windows) {
+            "echo %PRTT_TEST_VALUE%"
+        } else {
+            "echo $PRTT_TEST_VALUE"
+        };
+        assert_eq!(collect(command, &env).1, vec!["from-env"]);
+    }
+
+    #[test]
+    fn checks_report_whether_a_command_succeeds() {
+        assert!(succeeds("echo ok", &Vec::new()));
+        assert!(!succeeds("exit 1", &Vec::new()));
+        assert!(!succeeds(
+            "definitely-not-a-real-program-xyz --version",
+            &Vec::new()
+        ));
+    }
+
+    #[test]
+    fn stop_ends_a_long_command_quickly() {
+        let cancel = Cancel::default();
+        let stopper = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            stopper.stop();
+        });
+        let long = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let started = Instant::now();
+        let result = run(
+            &std::env::temp_dir(),
+            long,
+            &Vec::new(),
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(result, Ok(false));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        // Once stopped, nothing else starts.
+        assert_eq!(
+            run(
+                &std::env::temp_dir(),
+                "echo no",
+                &Vec::new(),
+                &cancel,
+                &mut |_| {}
+            ),
+            Ok(false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fresh_environment_includes_a_path() {
+        let env = fresh_env();
+        let path = env
+            .iter()
+            .find(|(name, _)| name == "Path")
+            .expect("Path present");
+        assert!(path.1.to_lowercase().contains("system32"));
+        assert!(succeeds("where cmd", &env));
+    }
+}
