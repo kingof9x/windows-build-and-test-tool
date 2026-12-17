@@ -73,6 +73,17 @@ fn chosen<'a>(recipe: &'a Recipe, target_ids: &[String]) -> Result<Vec<&'a Targe
     Ok(targets)
 }
 
+/// The parts of a recipe whose folder exists in this pull request. A recipe learned from one
+/// branch can list parts (say "web") that another branch doesn't have yet.
+pub fn present_targets(recipe: &Recipe, folder: &Path) -> Vec<String> {
+    recipe
+        .targets
+        .iter()
+        .filter(|t| t.working_dir == "." || folder.join(&t.working_dir).is_dir())
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 /// The winget command that installs a tool. Ids and options were validated when the recipe
 /// was saved, so they are safe to put on a command line.
 fn winget_install(winget_id: &str, installer_options: Option<&str>) -> String {
@@ -589,6 +600,20 @@ mod tests {
             .find(|t| t.id == id)
             .unwrap()
             .outcome
+    }
+
+    #[test]
+    fn parts_whose_folder_is_missing_are_not_present() {
+        let dir = TempDir::new("builder-present");
+        let mut recipe = two_part_recipe();
+        recipe.targets[0].working_dir = ".".into();
+        // "web" lives in a "web" folder, which this pull request doesn't have.
+        assert_eq!(
+            present_targets(&recipe, &dir.0),
+            vec![recipe.targets[0].id.clone()]
+        );
+        std::fs::create_dir_all(dir.0.join("web")).unwrap();
+        assert_eq!(present_targets(&recipe, &dir.0).len(), 2);
     }
 
     #[test]

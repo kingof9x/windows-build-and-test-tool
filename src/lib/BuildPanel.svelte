@@ -1,5 +1,6 @@
 <script lang="ts">
   // Choose which parts to build, see what will be installed, run it, and watch the log.
+  import { invoke } from "@tauri-apps/api/core";
   import { builds, type Plan } from "./buildStore.svelte";
   import type { Recipe } from "./recipeStore.svelte";
   import { timeAgo } from "./time";
@@ -24,6 +25,10 @@
   }
 
   let selected = $state<string[]>(initialSelection());
+  /** Parts whose folder exists in this pull request. Null until checked. */
+  let present = $state<string[] | null>(null);
+  /** The ticked parts that can actually be built here. */
+  const chosen = $derived(selected.filter((id) => present === null || present.includes(id)));
   let plan = $state<Plan | null>(null);
   let planError = $state("");
   let checking = $state(false);
@@ -42,9 +47,21 @@
     localStorage.setItem(storageKey, JSON.stringify(selected));
   }
 
+  // A recipe can list parts that this pull request doesn't contain (for example a folder
+  // that only exists on another branch). Check again after the download is updated.
+  $effect(() => {
+    void ws?.head_sha;
+    const [forRepo, forNumber] = [repo, number];
+    invoke<string[]>("build_parts_present", { repo: forRepo, number: forNumber })
+      .then((found) => {
+        if (forRepo === repo && forNumber === number) present = found;
+      })
+      .catch(() => (present = null));
+  });
+
   // Re-check the tools whenever the ticked parts change, and after a build finishes.
   $effect(() => {
-    const targets = [...selected];
+    const targets = [...chosen];
     void job?.running;
     if (targets.length === 0) {
       plan = null;
@@ -56,7 +73,7 @@
     builds
       .plan(repo, number, targets)
       .then((found) => {
-        if (targets.join() === selected.join()) {
+        if (targets.join() === chosen.join()) {
           plan = found;
           planError = "";
         }
@@ -98,16 +115,23 @@
 
   <div class="parts">
     {#each recipe.targets as target (target.id)}
-      <label>
+      {@const missing = present !== null && !present.includes(target.id)}
+      <label class:missing>
         <input
           type="checkbox"
-          checked={selected.includes(target.id)}
-          disabled={job?.running}
+          checked={!missing && selected.includes(target.id)}
+          disabled={job?.running || missing}
           onchange={() => toggle(target.id)}
         />
         <span>
           <strong>{target.name}</strong>
-          {#if target.description}<span class="hint"> · {target.description}</span>{/if}
+          {#if missing}
+            <span class="hint">
+              · not in this pull request (no <code>{target.working_dir}</code> folder)
+            </span>
+          {:else if target.description}
+            <span class="hint"> · {target.description}</span>
+          {/if}
         </span>
       </label>
     {/each}
@@ -144,8 +168,8 @@
     {:else}
       <button
         class="primary"
-        disabled={selected.length === 0 || builds.busy || checking || !plan}
-        onclick={() => builds.start(repo, number, selected)}
+        disabled={chosen.length === 0 || builds.busy || checking || !plan}
+        onclick={() => builds.start(repo, number, chosen)}
       >
         {#if toInstall.length}
           Install {toInstall.length} tool{toInstall.length === 1 ? "" : "s"}, then build and test
@@ -157,7 +181,7 @@
         <span class="hint">Another build is running.</span>
       {:else if checking}
         <span class="hint">Checking installed tools…</span>
-      {:else if selected.length === 0}
+      {:else if chosen.length === 0}
         <span class="hint">Tick at least one part.</span>
       {/if}
     {/if}
@@ -215,6 +239,9 @@
 </div>
 
 <style>
+  label.missing {
+    opacity: 0.6;
+  }
   .build {
     display: flex;
     flex-direction: column;
