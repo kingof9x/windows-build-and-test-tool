@@ -337,6 +337,7 @@ pub struct PullRequest {
     pub head_owner: Option<String>,
     /// The newest commit on the pull request.
     pub head_sha: String,
+    pub created_at: String,
     pub updated_at: String,
     pub url: String,
 }
@@ -353,11 +354,12 @@ struct PrNode {
     is_cross_repository: bool,
     head_repository_owner: Option<Login>,
     head_ref_oid: String,
+    created_at: String,
     updated_at: String,
     url: String,
 }
 
-const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,headRefOid,updatedAt,url";
+const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,headRefOid,createdAt,updatedAt,url";
 
 pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
     let nodes: Vec<PrNode> =
@@ -375,6 +377,7 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
             from_fork: n.is_cross_repository,
             head_owner: n.head_repository_owner.map(|o| o.login),
             head_sha: n.head_ref_oid,
+            created_at: n.created_at,
             updated_at: n.updated_at,
             url: n.url,
         })
@@ -395,7 +398,7 @@ pub fn is_valid_repo_name(full_name: &str) -> bool {
     matches!(full_name.split('/').collect::<Vec<_>>()[..], [owner, name] if ok(owner) && ok(name))
 }
 
-/// Open pull requests for one repo ("owner/name"), most recently updated first.
+/// Open pull requests for one repo ("owner/name"), lowest number (oldest) first.
 pub fn list_pull_requests(full_name: &str) -> Result<Vec<PullRequest>, String> {
     if !is_valid_repo_name(full_name) {
         return Err(format!("\"{full_name}\" is not a valid repo name."));
@@ -404,7 +407,7 @@ pub fn list_pull_requests(full_name: &str) -> Result<Vec<PullRequest>, String> {
         "pr", "list", "--repo", full_name, "--state", "open", "--limit", "200", "--json", PR_FIELDS,
     ])?;
     let mut prs = parse_pull_requests(&json)?;
-    prs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    prs.sort_by_key(|pr| pr.number);
     Ok(prs)
 }
 
@@ -470,15 +473,17 @@ mod tests {
         let json = r#"[
           {"number":7,"title":"Fix crash","author":{"login":"me"},"headRefName":"fix/crash","baseRefName":"main",
            "isDraft":false,"isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"headRefOid":"aaa111",
-           "updatedAt":"2026-12-10T08:00:00Z","url":"https://github.com/me/app/pull/7"},
+           "createdAt":"2026-12-01T09:30:00Z","updatedAt":"2026-12-10T08:00:00Z","url":"https://github.com/me/app/pull/7"},
           {"number":9,"title":"Outside change","author":null,"headRefName":"patch-1","baseRefName":"main",
            "isDraft":true,"isCrossRepository":true,"headRepositoryOwner":null,"headRefOid":"bbb222",
-           "updatedAt":"2026-12-11T08:00:00Z","url":"https://github.com/me/app/pull/9"}
+           "createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-11T08:00:00Z","url":"https://github.com/me/app/pull/9"}
         ]"#;
         let prs = parse_pull_requests(json).unwrap();
         assert_eq!(prs.len(), 2);
         assert_eq!(prs[0].head_branch, "fix/crash");
         assert_eq!(prs[0].base_branch, "main");
+        assert_eq!(prs[0].created_at, "2026-12-01T09:30:00Z");
+        assert_eq!(prs[0].updated_at, "2026-12-10T08:00:00Z");
         assert!(!prs[0].from_fork);
         assert_eq!(prs[1].author, "ghost");
         assert!(prs[1].from_fork && prs[1].is_draft);
