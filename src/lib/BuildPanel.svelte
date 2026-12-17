@@ -1,0 +1,339 @@
+<script lang="ts">
+  // Choose which parts to build, see what will be installed, run it, and watch the log.
+  import { builds, type Plan } from "./buildStore.svelte";
+  import type { Recipe } from "./recipeStore.svelte";
+  import { timeAgo } from "./time";
+  import { workspaces } from "./workspaces.svelte";
+
+  let { repo, number, recipe }: { repo: string; number: number; recipe: Recipe } = $props();
+
+  const storageKey = $derived(`prtt-parts:${recipe.id}`);
+
+  function initialSelection(): string[] {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`prtt-parts:${recipe.id}`) ?? "null");
+      if (Array.isArray(saved)) {
+        const known = saved.filter((id) => recipe.targets.some((t) => t.id === id));
+        if (known.length) return known;
+      }
+    } catch {
+      // Fall through to the recipe's defaults.
+    }
+    const defaults = recipe.targets.filter((t) => t.default).map((t) => t.id);
+    return defaults.length ? defaults : recipe.targets.map((t) => t.id);
+  }
+
+  let selected = $state<string[]>(initialSelection());
+  let plan = $state<Plan | null>(null);
+  let planError = $state("");
+  let checking = $state(false);
+  let runError = $state("");
+  let logBox = $state<HTMLElement | null>(null);
+  let showLog = $state(true);
+
+  const job = $derived(builds.jobFor(repo, number));
+  const result = $derived(builds.resultFor(repo, number));
+  const ws = $derived(workspaces.get(repo, number));
+  const toInstall = $derived(plan?.tools.filter((t) => t.state === "will_install") ?? []);
+  const outdatedResult = $derived(!!result && !!ws && result.head_sha !== ws.head_sha);
+
+  function toggle(id: string) {
+    selected = selected.includes(id) ? selected.filter((s) => s !== id) : [...selected, id];
+    localStorage.setItem(storageKey, JSON.stringify(selected));
+  }
+
+  // Re-check the tools whenever the ticked parts change, and after a build finishes.
+  $effect(() => {
+    const targets = [...selected];
+    void job?.running;
+    if (targets.length === 0) {
+      plan = null;
+      planError = "";
+      return;
+    }
+    if (job?.running) return;
+    checking = true;
+    builds
+      .plan(repo, number, targets)
+      .then((found) => {
+        if (targets.join() === selected.join()) {
+          plan = found;
+          planError = "";
+        }
+      })
+      .catch((e) => (planError = String(e)))
+      .finally(() => (checking = false));
+  });
+
+  $effect(() => {
+    builds.loadResult(repo, number);
+  });
+
+  // Keep the newest log lines in view.
+  $effect(() => {
+    void job?.log.length;
+    if (logBox) logBox.scrollTop = logBox.scrollHeight;
+  });
+
+  async function run(target: string) {
+    runError = "";
+    try {
+      await builds.runTarget(repo, number, target);
+    } catch (e) {
+      runError = String(e);
+    }
+  }
+
+  const icons = { pending: "○", running: "◐", ok: "✓", failed: "✗", skipped: "–" };
+  const outcomeWords = {
+    passed: "Passed",
+    failed: "Failed",
+    skipped: "Skipped",
+    stopped: "Stopped",
+  };
+</script>
+
+<div class="build">
+  <h4>Build and test on this computer</h4>
+
+  <div class="parts">
+    {#each recipe.targets as target (target.id)}
+      <label>
+        <input
+          type="checkbox"
+          checked={selected.includes(target.id)}
+          disabled={job?.running}
+          onchange={() => toggle(target.id)}
+        />
+        <span>
+          <strong>{target.name}</strong>
+          {#if target.description}<span class="hint"> · {target.description}</span>{/if}
+        </span>
+      </label>
+    {/each}
+  </div>
+
+  {#if planError}
+    <p class="error">{planError}</p>
+  {:else if plan && !job?.running}
+    <div class="tools">
+      {#each plan.tools as item (item.tool.id)}
+        <div>
+          {#if item.state === "installed"}
+            <span class="ok">✓</span> {item.tool.name}
+            <span class="hint">already installed</span>
+          {:else if item.state === "will_install"}
+            <span class="warn">+</span> {item.tool.name}
+            <span class="warn">will be installed with winget ({item.tool.winget_id})</span>
+          {:else}
+            <span class="bad">!</span> {item.tool.name}
+            <span class="bad">needs installing by hand.</span>
+            <span class="hint">{item.tool.manual_install}</span>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <div class="row">
+    {#if job?.running}
+      <button class="danger" onclick={() => builds.stop()} disabled={job.stopping}>
+        {job.stopping ? "Stopping…" : "Stop"}
+      </button>
+      <span class="hint">Running…</span>
+    {:else}
+      <button
+        class="primary"
+        disabled={selected.length === 0 || builds.busy || checking || !plan}
+        onclick={() => builds.start(repo, number, selected)}
+      >
+        {#if toInstall.length}
+          Install {toInstall.length} tool{toInstall.length === 1 ? "" : "s"}, then build and test
+        {:else}
+          Build and test
+        {/if}
+      </button>
+      {#if builds.busy}
+        <span class="hint">Another build is running.</span>
+      {:else if checking}
+        <span class="hint">Checking installed tools…</span>
+      {:else if selected.length === 0}
+        <span class="hint">Tick at least one part.</span>
+      {/if}
+    {/if}
+  </div>
+
+  {#if job}
+    {#if job.error}<p class="error">{job.error}</p>{/if}
+    {#if job.steps.length}
+      <ol class="steps">
+        {#each job.steps as step, index}
+          <li class={job.statuses[index]}>
+            <span class="icon">{icons[job.statuses[index] ?? "pending"]}</span>
+            <span>{step.label}</span>
+            <code>{step.command}</code>
+          </li>
+        {/each}
+      </ol>
+      <div class="row">
+        <button onclick={() => (showLog = !showLog)}>{showLog ? "Hide log" : "Show log"}</button>
+      </div>
+      {#if showLog}
+        <pre class="log" bind:this={logBox}>{job.log.join("\n")}</pre>
+      {/if}
+    {/if}
+  {/if}
+
+  {#if result && !job?.running}
+    <div class="result" class:pass={result.all_passed}>
+      <strong>{result.all_passed ? "Everything passed" : "Not everything passed"}</strong>
+      <span class="hint">
+        · commit {result.head_sha.slice(0, 7)} ·
+        {timeAgo(new Date(result.finished_at * 1000).toISOString())}
+      </span>
+      {#if outdatedResult}
+        <div class="warn">
+          The download has been updated since this build. Build again to test the latest changes.
+        </div>
+      {/if}
+      {#each result.targets as target (target.id)}
+        <div class="outcome">
+          <span class={target.outcome}>{outcomeWords[target.outcome]}</span>
+          {target.name}
+          {#if target.outcome === "passed" && !target.tests_ran}
+            <span class="hint">(built; it has no automated tests)</span>
+          {/if}
+          {#if target.detail}<span class="hint">{target.detail}</span>{/if}
+          {#if target.outcome === "passed" && recipe.targets.find((t) => t.id === target.id)?.run}
+            <button onclick={() => run(target.id)}>Run it</button>
+          {/if}
+        </div>
+      {/each}
+      {#if runError}<p class="error">{runError}</p>{/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .build {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+  }
+  h4 {
+    margin: 6px 0 0;
+    font-size: 13px;
+  }
+  p {
+    margin: 0;
+  }
+  .parts,
+  .tools {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  label {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .row button,
+  .outcome button {
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+  .ok,
+  .passed {
+    color: var(--good);
+    font-weight: 600;
+  }
+  .warn,
+  .skipped,
+  .stopped {
+    color: var(--warn-text);
+  }
+  .bad,
+  .failed {
+    color: var(--bad);
+    font-weight: 600;
+  }
+  .danger {
+    border-color: var(--bad);
+    background: var(--bad);
+    color: #fff;
+  }
+  .steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .steps li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+    font-weight: 400;
+  }
+  .steps li.pending,
+  .steps li.skipped {
+    color: var(--muted);
+  }
+  .steps li.ok .icon {
+    color: var(--good);
+  }
+  .steps li.failed .icon {
+    color: var(--bad);
+  }
+  .icon {
+    width: 14px;
+    text-align: center;
+  }
+  code {
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--hover);
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .log {
+    margin: 0;
+    max-height: 280px;
+    overflow: auto;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    font: 12px/1.4 Consolas, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .result {
+    padding: 8px 10px;
+    border-left: 3px solid var(--bad);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .result.pass {
+    border-left-color: var(--good);
+  }
+  .outcome {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+  }
+</style>

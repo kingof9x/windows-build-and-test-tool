@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { builds } from "$lib/buildStore.svelte";
   import Environments from "$lib/Environments.svelte";
   import Projects from "$lib/Projects.svelte";
   import Recipes from "$lib/Recipes.svelte";
@@ -18,7 +19,12 @@
 
   onMount(() => {
     recipes.load();
-    return workspaces.start();
+    const stopBuilds = builds.start_listening();
+    const stopWorkspaces = workspaces.start();
+    return () => {
+      stopBuilds();
+      stopWorkspaces();
+    };
   });
 </script>
 

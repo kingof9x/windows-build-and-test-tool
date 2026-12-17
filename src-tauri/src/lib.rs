@@ -1,13 +1,17 @@
+mod builder;
 mod claude;
 mod github;
+mod ledger;
 mod proc;
 mod recipes;
+mod runner;
 mod tools;
 mod workspace;
 
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 /// Runs slow work (starting programs, talking to GitHub) off the UI thread.
@@ -28,9 +32,16 @@ fn workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Where saved recipes are kept (the app's own data folder).
 fn recipe_store(app: &AppHandle) -> Result<recipes::Store, String> {
-    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(recipes::Store::new(&data))
+    Ok(recipes::Store::new(&app_data(app)?))
 }
+
+fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+/// The build that is running, if any. Only one runs at a time.
+#[derive(Default)]
+struct RunningBuild(Mutex<Option<runner::Cancel>>);
 
 /// Reports which helper programs (git, GitHub CLI, winget, Claude Code) are installed.
 #[tauri::command]
@@ -188,10 +199,171 @@ async fn recipe_delete(app: AppHandle, id: String) -> Result<(), String> {
     background(move || store.delete(&id)).await
 }
 
+/// The recipe for a downloaded pull request, or a plain message if there isn't one.
+fn recipe_and_folder(
+    app: &AppHandle,
+    repo: &str,
+    number: u64,
+) -> Result<(recipes::Recipe, PathBuf), String> {
+    let folder = workspace::folder_of(&workspace_root(app)?, repo, number)?;
+    let found = recipe_store(app)?
+        .find_for(repo, &folder)
+        .ok_or("There is no recipe for this project yet. Ask Claude what it needs first.")?;
+    Ok((found.recipe, folder))
+}
+
+/// Checks which tools are installed and lists the steps a build would run.
+#[tauri::command]
+async fn build_plan(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    targets: Vec<String>,
+) -> Result<builder::Plan, String> {
+    let (recipe, _) = recipe_and_folder(&app, &repo, number)?;
+    background(move || builder::plan_for(&recipe, &targets)).await
+}
+
+#[derive(Clone, Serialize)]
+struct BuildStarted<'a> {
+    repo: &'a str,
+    number: u64,
+    plan: &'a builder::Plan,
+}
+
+#[derive(Clone, Serialize)]
+struct BuildProgress<'a> {
+    repo: &'a str,
+    number: u64,
+    event: builder::BuildEvent,
+}
+
+/// Installs missing tools, then builds and tests the chosen parts.
+/// Sends "build-started" once and "build-event" as it goes; returns the result at the end.
+#[tauri::command]
+async fn build_start(
+    app: AppHandle,
+    running: State<'_, RunningBuild>,
+    repo: String,
+    number: u64,
+    targets: Vec<String>,
+) -> Result<builder::BuildResult, String> {
+    let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    let head_sha = workspace::head_sha_of(&workspace_root(&app)?, &repo, number)?;
+    let ledger = ledger::Ledger::new(&app_data(&app)?);
+
+    let cancel = runner::Cancel::default();
+    {
+        let mut slot = running.0.lock().unwrap();
+        if slot.is_some() {
+            return Err("Another build is already running. Wait for it or stop it first.".into());
+        }
+        *slot = Some(cancel.clone());
+    }
+
+    let events = app.clone();
+    let outcome = background(move || {
+        let plan = builder::plan_for(&recipe, &targets)?;
+        let _ = events.emit(
+            "build-started",
+            BuildStarted {
+                repo: &repo,
+                number,
+                plan: &plan,
+            },
+        );
+        let job = builder::Job {
+            folder: &folder,
+            repo: &repo,
+            number,
+            head_sha: &head_sha,
+            recipe: &recipe,
+            plan: &plan,
+            ledger: &ledger,
+            cancel: &cancel,
+        };
+        let result = builder::run_job(&job, &mut builder::RealMachine, &|event| {
+            let _ = events.emit(
+                "build-event",
+                BuildProgress {
+                    repo: &repo,
+                    number,
+                    event,
+                },
+            );
+        });
+        if let Ok(json) = serde_json::to_string_pretty(&result) {
+            let _ = std::fs::write(workspace::result_path(&folder), json);
+        }
+        Ok(result)
+    })
+    .await;
+
+    *running.0.lock().unwrap() = None;
+    outcome
+}
+
+/// Stops the running build, if there is one.
+#[tauri::command]
+fn build_stop(running: State<'_, RunningBuild>) {
+    if let Some(cancel) = running.0.lock().unwrap().as_ref() {
+        // Stopping can take a moment (it ends a whole tree of programs), so don't hold the UI.
+        let cancel = cancel.clone();
+        std::thread::spawn(move || cancel.stop());
+    }
+}
+
+/// The result of the last local build of a downloaded pull request.
+#[tauri::command]
+async fn build_last_result(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<Option<builder::BuildResult>, String> {
+    let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
+    Ok(std::fs::read_to_string(workspace::result_path(&folder))
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// Dev tools this app installed itself.
+#[tauri::command]
+async fn installed_tools(app: AppHandle) -> Result<Vec<ledger::InstalledTool>, String> {
+    let ledger = ledger::Ledger::new(&app_data(&app)?);
+    background(move || Ok(ledger.list())).await
+}
+
+/// Starts a built app in its own window.
+#[tauri::command]
+async fn target_run(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    target: String,
+) -> Result<(), String> {
+    let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    let target = recipe
+        .targets
+        .iter()
+        .find(|t| t.id == target)
+        .ok_or("The recipe has no such part.")?;
+    let command = target
+        .run
+        .clone()
+        .ok_or("The recipe doesn't say how to start this part.")?;
+    let dir = if target.working_dir == "." {
+        folder
+    } else {
+        folder.join(&target.working_dir)
+    };
+    background(move || runner::launch(&dir, &command, &runner::fresh_env())).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(RunningBuild::default())
         .invoke_handler(tauri::generate_handler![
             check_tools,
             github_auth_state,
@@ -209,6 +381,12 @@ pub fn run() {
             recipe_analyze,
             recipe_save,
             recipe_delete,
+            build_plan,
+            build_start,
+            build_stop,
+            build_last_result,
+            target_run,
+            installed_tools,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

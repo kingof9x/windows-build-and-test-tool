@@ -48,6 +48,11 @@ fn note_path(folder: &Path) -> PathBuf {
     folder.with_extension("json")
 }
 
+/// Where the result of the last local build of a download is kept.
+pub fn result_path(folder: &Path) -> PathBuf {
+    folder.with_extension("result.json")
+}
+
 fn read_note(folder: &Path) -> Option<Note> {
     serde_json::from_str(&fs::read_to_string(note_path(folder)).ok()?).ok()
 }
@@ -219,6 +224,14 @@ pub fn folder_of(root: &Path, repo: &str, number: u64) -> Result<PathBuf, String
     }
 }
 
+/// The commit a downloaded pull request is currently on.
+pub fn head_sha_of(root: &Path, repo: &str, number: u64) -> Result<String, String> {
+    let folder = folder_of(root, repo, number)?;
+    Ok(read_note(&folder)
+        .map(|note| note.head_sha)
+        .unwrap_or_default())
+}
+
 /// Removes a downloaded pull request. Refuses to touch folders this app didn't create.
 pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
     let folder = folder_for(root, repo, number)?;
@@ -230,6 +243,7 @@ pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
     }
     delete_folder(&folder)?;
     let _ = fs::remove_file(note_path(&folder));
+    let _ = fs::remove_file(result_path(&folder));
     // Tidy up the repo and owner folders if they're now empty (remove_dir only removes empty ones).
     if let Some(repo_folder) = folder.parent() {
         let _ = fs::remove_dir(repo_folder);
@@ -328,9 +342,13 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&locked, permissions).unwrap();
 
+        fs::write(result_path(&folder), "{}").unwrap();
+        assert_eq!(head_sha_of(&root.0, "me/app", 1).unwrap(), "abc");
+
         remove(&root.0, "me/app", 1).unwrap();
         assert!(!folder.exists());
         assert!(!note_path(&folder).exists());
+        assert!(!result_path(&folder).exists());
         assert!(!root.0.join("me").exists());
         assert!(root.0.exists());
     }
