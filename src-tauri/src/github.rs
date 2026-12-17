@@ -5,7 +5,7 @@
 use crate::proc::hidden;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 const HOST: &str = "github.com";
@@ -35,8 +35,17 @@ fn gh_program() -> Option<PathBuf> {
 
 /// Runs `gh` and returns what it printed, or its error message.
 fn gh(args: &[&str]) -> Result<String, String> {
+    gh_in(None, args)
+}
+
+/// Runs `gh` inside a folder (for commands that act on a downloaded repo).
+pub fn gh_in(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let program = gh_program().ok_or("The GitHub CLI is not installed.")?;
-    let output = hidden(program)
+    let mut command = hidden(program);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -326,6 +335,8 @@ pub struct PullRequest {
     /// True when the branch lives in someone else's copy (fork) of the repo.
     pub from_fork: bool,
     pub head_owner: Option<String>,
+    /// The newest commit on the pull request.
+    pub head_sha: String,
     pub updated_at: String,
     pub url: String,
 }
@@ -341,11 +352,12 @@ struct PrNode {
     is_draft: bool,
     is_cross_repository: bool,
     head_repository_owner: Option<Login>,
+    head_ref_oid: String,
     updated_at: String,
     url: String,
 }
 
-const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,updatedAt,url";
+const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,headRefOid,updatedAt,url";
 
 pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
     let nodes: Vec<PrNode> =
@@ -362,6 +374,7 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
             is_draft: n.is_draft,
             from_fork: n.is_cross_repository,
             head_owner: n.head_repository_owner.map(|o| o.login),
+            head_sha: n.head_ref_oid,
             updated_at: n.updated_at,
             url: n.url,
         })
@@ -372,6 +385,8 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
 pub fn is_valid_repo_name(full_name: &str) -> bool {
     let ok = |part: &str| {
         !part.is_empty()
+            && part != "."
+            && part != ".."
             && !part.starts_with('-')
             && part
                 .chars()
@@ -454,10 +469,10 @@ mod tests {
     fn reads_pull_requests() {
         let json = r#"[
           {"number":7,"title":"Fix crash","author":{"login":"me"},"headRefName":"fix/crash","baseRefName":"main",
-           "isDraft":false,"isCrossRepository":false,"headRepositoryOwner":{"login":"me"},
+           "isDraft":false,"isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"headRefOid":"aaa111",
            "updatedAt":"2026-12-10T08:00:00Z","url":"https://github.com/me/app/pull/7"},
           {"number":9,"title":"Outside change","author":null,"headRefName":"patch-1","baseRefName":"main",
-           "isDraft":true,"isCrossRepository":true,"headRepositoryOwner":null,
+           "isDraft":true,"isCrossRepository":true,"headRepositoryOwner":null,"headRefOid":"bbb222",
            "updatedAt":"2026-12-11T08:00:00Z","url":"https://github.com/me/app/pull/9"}
         ]"#;
         let prs = parse_pull_requests(json).unwrap();
@@ -478,6 +493,8 @@ mod tests {
         assert!(!is_valid_repo_name("me/--web"));
         assert!(!is_valid_repo_name("me/app name"));
         assert!(!is_valid_repo_name("/app"));
+        assert!(!is_valid_repo_name("me/.."));
+        assert!(!is_valid_repo_name("../app"));
     }
 
     // These talk to the real GitHub account signed in on this machine.

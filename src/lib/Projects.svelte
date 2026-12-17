@@ -4,6 +4,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { timeAgo } from "./time";
+  import WorkspaceActions from "./WorkspaceActions.svelte";
 
   type AuthState =
     | { state: "gh_missing" }
@@ -34,6 +35,7 @@
     is_draft: boolean;
     from_fork: boolean;
     head_owner: string | null;
+    head_sha: string;
     updated_at: string;
     url: string;
   };
@@ -174,13 +176,13 @@
     <p>
       This app signs in through GitHub's own command-line tool, which isn't installed yet.
     </p>
-    <button class="primary" onclick={installCli} disabled={!!busy}>Install GitHub CLI</button>
+    <button class="primary big" onclick={installCli} disabled={!!busy}>Install GitHub CLI</button>
     {#if busy}<p class="hint">{busy}</p>{/if}
   </div>
 {:else if auth.state === "signed_out"}
   <div class="card">
     <p>Sign in to see your repos and pull requests.</p>
-    <button class="primary" onclick={signIn} disabled={!!busy}>Sign in with GitHub</button>
+    <button class="primary big" onclick={signIn} disabled={!!busy}>Sign in with GitHub</button>
     {#if signInCode}
       <p>
         Enter this code on the GitHub page that just opened (it's also copied to your clipboard):
@@ -193,7 +195,7 @@
   <div class="card">
     <p>You're signed in, but GitHub couldn't be reached.</p>
     <p class="hint">{auth.message}</p>
-    <button class="primary" onclick={checkAuth}>Try again</button>
+    <button class="primary big" onclick={checkAuth}>Try again</button>
   </div>
 {:else}
   <div class="columns">
@@ -282,6 +284,7 @@
                   Building it runs their code on your computer.
                 </p>
               {/if}
+              <WorkspaceActions repo={selected.full_name} number={pr.number} latestSha={pr.head_sha} />
             </article>
           {/each}
         {/if}

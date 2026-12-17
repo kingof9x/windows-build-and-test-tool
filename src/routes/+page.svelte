@@ -1,16 +1,20 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import Environments from "$lib/Environments.svelte";
   import Projects from "$lib/Projects.svelte";
   import Setup from "$lib/Setup.svelte";
+  import { workspaces } from "$lib/workspaces.svelte";
 
   const sections = ["Projects", "Environments", "Storage", "Setup"] as const;
   type Section = (typeof sections)[number];
 
   const comingSoon: Partial<Record<Section, string>> = {
-    Environments: "Dev tools this app has installed, and one-click cleanup, will appear here.",
     Storage: "GitHub artifact storage per repo, and bulk cleanup, will appear here.",
   };
 
   let current = $state<Section>("Projects");
+
+  onMount(() => workspaces.start());
 </script>
 
 <div class="app">
@@ -28,6 +32,8 @@
     <div class="page" hidden={current !== "Projects"}><Projects /></div>
     {#if current === "Setup"}
       <div class="page"><Setup /></div>
+    {:else if current === "Environments"}
+      <div class="page"><Environments /></div>
     {:else if current !== "Projects"}
       <div class="page">
         <h2>{current}</h2>
@@ -98,10 +104,12 @@
     cursor: pointer;
   }
   :global(button.primary) {
-    padding: 8px 16px;
     border-color: var(--accent);
     background: var(--accent);
     color: #fff;
+  }
+  :global(button.big) {
+    padding: 8px 16px;
   }
   :global(button:disabled) {
     opacity: 0.6;

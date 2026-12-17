@@ -45,7 +45,7 @@
     {/each}
   </tbody>
 </table>
-<button class="primary" onclick={refresh} disabled={loading}>
+<button class="primary big" onclick={refresh} disabled={loading}>
   {loading ? "Checking…" : "Check again"}
 </button>
 
