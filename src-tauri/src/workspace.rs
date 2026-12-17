@@ -1,0 +1,418 @@
+//! Downloads pull requests into their own folders and removes them again.
+//!
+//! Layout under the workspace root:
+//!   <root>/<owner>/<repo>/pr-<number>/        the downloaded code
+//!   <root>/<owner>/<repo>/pr-<number>.json    a note this app writes about it
+//!
+//! The note doubles as a safety check: this app only ever deletes a folder that has one.
+
+use crate::github::{gh_in, is_valid_repo_name};
+use crate::proc::hidden;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What this app remembers about one download.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Note {
+    repo: String,
+    number: u64,
+    branch: String,
+    head_sha: String,
+    /// Seconds since 1970.
+    downloaded_at: u64,
+}
+
+/// One downloaded pull request, as shown in the app.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Workspace {
+    pub repo: String,
+    pub number: u64,
+    pub branch: String,
+    pub head_sha: String,
+    pub downloaded_at: u64,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+fn folder_for(root: &Path, repo: &str, number: u64) -> Result<PathBuf, String> {
+    if !is_valid_repo_name(repo) {
+        return Err(format!("\"{repo}\" is not a valid repo name."));
+    }
+    let (owner, name) = repo.split_once('/').expect("validated above");
+    Ok(root.join(owner).join(name).join(format!("pr-{number}")))
+}
+
+fn note_path(folder: &Path) -> PathBuf {
+    folder.with_extension("json")
+}
+
+fn read_note(folder: &Path) -> Option<Note> {
+    serde_json::from_str(&fs::read_to_string(note_path(folder)).ok()?).ok()
+}
+
+fn write_note(folder: &Path, note: &Note) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(note).map_err(|e| e.to_string())?;
+    fs::write(note_path(folder), json).map_err(|e| format!("Could not save the download note: {e}"))
+}
+
+/// Total size of a folder's files. Links are not followed.
+fn folder_size(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => folder_size(&entry.path()),
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn to_workspace(folder: &Path, note: Note) -> Workspace {
+    Workspace {
+        repo: note.repo,
+        number: note.number,
+        branch: note.branch,
+        head_sha: note.head_sha,
+        downloaded_at: note.downloaded_at,
+        path: folder.to_string_lossy().into_owned(),
+        size_bytes: folder_size(folder),
+    }
+}
+
+fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
+    let output = hidden("git")
+        .current_dir(folder)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Could not start git: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// Deletes a folder, including git's read-only files (which Windows refuses to delete as-is).
+fn delete_folder(folder: &Path) -> Result<(), String> {
+    fn clear_read_only(folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                clear_read_only(&entry.path());
+            } else if meta.permissions().readonly() {
+                let mut permissions = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), permissions);
+            }
+        }
+    }
+    if !folder.exists() {
+        return Ok(());
+    }
+    if fs::remove_dir_all(folder).is_ok() {
+        return Ok(());
+    }
+    clear_read_only(folder);
+    fs::remove_dir_all(folder).map_err(|e| {
+        format!(
+            "Could not remove {}: {e}\nClose any program that has files open in that folder, then try again.",
+            folder.display()
+        )
+    })
+}
+
+/// Downloads a pull request, or brings an existing download up to date.
+/// `progress` receives short status messages for the screen.
+pub fn download(
+    root: &Path,
+    repo: &str,
+    number: u64,
+    progress: impl Fn(&str),
+) -> Result<Workspace, String> {
+    let folder = folder_for(root, repo, number)?;
+    let number_text = number.to_string();
+    let existing = read_note(&folder);
+
+    if folder.exists() && existing.is_none() {
+        return Err(format!(
+            "{} already exists but wasn't created by this app, so it was left alone.",
+            folder.display()
+        ));
+    }
+
+    if existing.is_some() && folder.exists() {
+        progress("Getting the latest changes…");
+        gh_in(Some(&folder), &["pr", "checkout", &number_text, "--force"])?;
+    } else {
+        let parent = folder.parent().expect("folder is always inside the root");
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        progress("Downloading the repo…");
+        let folder_text = folder.to_string_lossy();
+        let fresh = gh_in(None, &["repo", "clone", repo, &folder_text]).and_then(|_| {
+            progress("Switching to the pull request's branch…");
+            gh_in(Some(&folder), &["pr", "checkout", &number_text])
+        });
+        if let Err(error) = fresh {
+            // Don't leave a half-finished download behind.
+            let _ = delete_folder(&folder);
+            return Err(error);
+        }
+    }
+
+    if folder.join(".gitmodules").exists() {
+        progress("Downloading linked repos (submodules)…");
+        git(&folder, &["submodule", "update", "--init", "--recursive"])?;
+    }
+
+    let note = Note {
+        repo: repo.to_string(),
+        number,
+        branch: git(&folder, &["branch", "--show-current"])?,
+        head_sha: git(&folder, &["rev-parse", "HEAD"])?,
+        downloaded_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    };
+    write_note(&folder, &note)?;
+    Ok(to_workspace(&folder, note))
+}
+
+/// Every pull request this app has downloaded, newest first.
+pub fn list(root: &Path) -> Vec<Workspace> {
+    let subfolders = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut found: Vec<Workspace> = subfolders(root)
+        .iter()
+        .flat_map(|owner| subfolders(owner))
+        .flat_map(|repo| subfolders(&repo))
+        .filter_map(|folder| read_note(&folder).map(|note| to_workspace(&folder, note)))
+        .collect();
+    found.sort_by_key(|w| std::cmp::Reverse(w.downloaded_at));
+    found
+}
+
+/// Where a downloaded pull request lives, if this app downloaded it.
+pub fn folder_of(root: &Path, repo: &str, number: u64) -> Result<PathBuf, String> {
+    let folder = folder_for(root, repo, number)?;
+    match read_note(&folder) {
+        Some(_) if folder.exists() => Ok(folder),
+        _ => Err("That pull request isn't downloaded.".to_string()),
+    }
+}
+
+/// Removes a downloaded pull request. Refuses to touch folders this app didn't create.
+pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
+    let folder = folder_for(root, repo, number)?;
+    if read_note(&folder).is_none() {
+        return Err(format!(
+            "{} wasn't created by this app, so it was left alone.",
+            folder.display()
+        ));
+    }
+    delete_folder(&folder)?;
+    let _ = fs::remove_file(note_path(&folder));
+    // Tidy up the repo and owner folders if they're now empty (remove_dir only removes empty ones).
+    if let Some(repo_folder) = folder.parent() {
+        let _ = fs::remove_dir(repo_folder);
+        if let Some(owner_folder) = repo_folder.parent() {
+            let _ = fs::remove_dir(owner_folder);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh empty folder for one test, deleted when the test ends.
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("prtt-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = delete_folder(&self.0);
+        }
+    }
+
+    fn fake_download(root: &Path, repo: &str, number: u64, downloaded_at: u64) -> PathBuf {
+        let folder = folder_for(root, repo, number).unwrap();
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src").join("main.rs"), "fn main() {}").unwrap();
+        let note = Note {
+            repo: repo.into(),
+            number,
+            branch: "fix".into(),
+            head_sha: "abc".into(),
+            downloaded_at,
+        };
+        write_note(&folder, &note).unwrap();
+        folder
+    }
+
+    #[test]
+    fn folders_are_laid_out_by_owner_repo_and_number() {
+        let folder = folder_for(Path::new("root"), "me/app", 7).unwrap();
+        assert_eq!(
+            folder,
+            Path::new("root").join("me").join("app").join("pr-7")
+        );
+        assert_eq!(
+            note_path(&folder),
+            Path::new("root").join("me").join("app").join("pr-7.json")
+        );
+    }
+
+    #[test]
+    fn unsafe_repo_names_cannot_escape_the_root() {
+        for bad in ["../x", "me/..", "me/app/../..", "me\\app", "C:/x", ""] {
+            assert!(folder_for(Path::new("root"), bad, 1).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lists_downloads_newest_first_with_sizes() {
+        let root = TempRoot::new("list");
+        fake_download(&root.0, "me/app", 1, 100);
+        fake_download(&root.0, "me/other", 5, 300);
+        // A folder without a note is not ours and must not be listed.
+        fs::create_dir_all(root.0.join("me").join("app").join("pr-99")).unwrap();
+
+        let found = list(&root.0);
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].repo.as_str(), found[0].number), ("me/other", 5));
+        assert_eq!((found[1].repo.as_str(), found[1].number), ("me/app", 1));
+        assert_eq!(found[0].size_bytes, "fn main() {}".len() as u64);
+    }
+
+    #[test]
+    fn empty_or_missing_root_lists_nothing() {
+        let root = TempRoot::new("empty");
+        assert!(list(&root.0).is_empty());
+        assert!(list(&root.0.join("does-not-exist")).is_empty());
+    }
+
+    #[test]
+    fn remove_deletes_the_folder_note_and_empty_parents() {
+        let root = TempRoot::new("remove");
+        let folder = fake_download(&root.0, "me/app", 1, 100);
+        // git marks its files read-only; removal must cope with that.
+        let locked = folder.join("src").join("main.rs");
+        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&locked, permissions).unwrap();
+
+        remove(&root.0, "me/app", 1).unwrap();
+        assert!(!folder.exists());
+        assert!(!note_path(&folder).exists());
+        assert!(!root.0.join("me").exists());
+        assert!(root.0.exists());
+    }
+
+    #[test]
+    fn remove_keeps_other_downloads_of_the_same_repo() {
+        let root = TempRoot::new("siblings");
+        fake_download(&root.0, "me/app", 1, 100);
+        let other = fake_download(&root.0, "me/app", 2, 200);
+        remove(&root.0, "me/app", 1).unwrap();
+        assert!(other.exists());
+        assert_eq!(list(&root.0).len(), 1);
+    }
+
+    #[test]
+    fn refuses_to_remove_a_folder_it_did_not_create() {
+        let root = TempRoot::new("foreign");
+        let folder = folder_for(&root.0, "me/app", 3).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("precious.txt"), "keep me").unwrap();
+
+        assert!(remove(&root.0, "me/app", 3).is_err());
+        assert!(folder.join("precious.txt").exists());
+        assert!(folder_of(&root.0, "me/app", 3).is_err());
+    }
+
+    #[test]
+    fn refuses_to_download_over_a_folder_it_did_not_create() {
+        let root = TempRoot::new("occupied");
+        let folder = folder_for(&root.0, "me/app", 4).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("precious.txt"), "keep me").unwrap();
+
+        assert!(download(&root.0, "me/app", 4, |_| {}).is_err());
+        assert!(folder.join("precious.txt").exists());
+    }
+
+    // Downloads a real pull request, updates it, and removes it.
+    // Run with: PRTT_TEST_REPO=owner/name PRTT_TEST_PR=12 cargo test -- --ignored live_download
+    #[test]
+    #[ignore]
+    fn live_download_update_and_remove() {
+        let repo = std::env::var("PRTT_TEST_REPO").expect("set PRTT_TEST_REPO");
+        let number: u64 = std::env::var("PRTT_TEST_PR")
+            .expect("set PRTT_TEST_PR")
+            .parse()
+            .unwrap();
+        let root = TempRoot::new("live");
+
+        let first = download(&root.0, &repo, number, |m| println!("  {m}")).unwrap();
+        println!(
+            "downloaded branch {} at {} ({} bytes)",
+            first.branch,
+            &first.head_sha[..7],
+            first.size_bytes
+        );
+        assert!(!first.branch.is_empty() && first.head_sha.len() == 40 && first.size_bytes > 0);
+        assert!(Path::new(&first.path).join(".git").exists());
+
+        let again = download(&root.0, &repo, number, |m| println!("  {m}")).unwrap();
+        assert_eq!(again.head_sha, first.head_sha);
+        assert_eq!(list(&root.0).len(), 1);
+
+        remove(&root.0, &repo, number).unwrap();
+        assert!(!Path::new(&first.path).exists());
+        assert!(list(&root.0).is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_failed_download_leaves_nothing_behind() {
+        let root = TempRoot::new("live-fail");
+        let result = download(&root.0, "kingof9x/this-repo-does-not-exist-xyz", 1, |_| {});
+        assert!(result.is_err());
+        assert!(list(&root.0).is_empty());
+        assert!(
+            !root
+                .0
+                .join("kingof9x")
+                .join("this-repo-does-not-exist-xyz")
+                .join("pr-1")
+                .exists()
+        );
+    }
+}

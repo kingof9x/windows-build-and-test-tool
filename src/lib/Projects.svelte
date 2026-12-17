@@ -1,0 +1,463 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+  import { onMount } from "svelte";
+  import { timeAgo } from "./time";
+  import WorkspaceActions from "./WorkspaceActions.svelte";
+
+  type AuthState =
+    | { state: "gh_missing" }
+    | { state: "signed_out" }
+    | { state: "signed_in"; login: string }
+    | { state: "unreachable"; message: string };
+
+  type Repo = {
+    full_name: string;
+    owner: string;
+    name: string;
+    description: string | null;
+    is_private: boolean;
+    is_archived: boolean;
+    is_fork: boolean;
+    default_branch: string | null;
+    pushed_at: string | null;
+    open_prs: number;
+    url: string;
+  };
+
+  type PullRequest = {
+    number: number;
+    title: string;
+    author: string;
+    head_branch: string;
+    base_branch: string;
+    is_draft: boolean;
+    from_fork: boolean;
+    head_owner: string | null;
+    head_sha: string;
+    updated_at: string;
+    url: string;
+  };
+
+  const DEVICE_URL = "https://github.com/login/device";
+
+  let auth = $state<AuthState | null>(null);
+  let busy = $state("");
+  let error = $state("");
+  let signInCode = $state("");
+
+  let repos = $state<Repo[]>([]);
+  let reposLoading = $state(false);
+  let filter = $state("");
+  let onlyWithPrs = $state(true);
+
+  let selected = $state<Repo | null>(null);
+  let prs = $state<PullRequest[]>([]);
+  let prsLoading = $state(false);
+  let prsError = $state("");
+
+  const login = $derived(auth?.state === "signed_in" ? auth.login : "");
+  const visibleRepos = $derived(
+    repos.filter(
+      (r) =>
+        (!onlyWithPrs || r.open_prs > 0) &&
+        r.full_name.toLowerCase().includes(filter.trim().toLowerCase()),
+    ),
+  );
+  const totalOpenPrs = $derived(repos.reduce((sum, r) => sum + r.open_prs, 0));
+
+  async function checkAuth() {
+    error = "";
+    try {
+      auth = await invoke<AuthState>("github_auth_state");
+      if (auth.state === "signed_in") await loadRepos();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function installCli() {
+    busy = "Installing the GitHub CLI…";
+    error = "";
+    try {
+      await invoke("github_install_cli");
+      await checkAuth();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function signIn() {
+    busy = "Waiting for you to approve the sign-in in your browser…";
+    error = "";
+    signInCode = "";
+    try {
+      auth = await invoke<AuthState>("github_sign_in");
+      if (auth.state === "signed_in") await loadRepos();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = "";
+      signInCode = "";
+    }
+  }
+
+  async function loadRepos() {
+    reposLoading = true;
+    error = "";
+    try {
+      repos = await invoke<Repo[]>("github_list_repos");
+      if (selected) {
+        selected = repos.find((r) => r.full_name === selected?.full_name) ?? null;
+      }
+    } catch (e) {
+      error = String(e);
+    } finally {
+      reposLoading = false;
+    }
+  }
+
+  async function selectRepo(repo: Repo) {
+    selected = repo;
+    prs = [];
+    prsError = "";
+    prsLoading = true;
+    try {
+      const result = await invoke<PullRequest[]>("github_list_pull_requests", {
+        repo: repo.full_name,
+      });
+      // Ignore the answer if the user has clicked a different repo meanwhile.
+      if (selected?.full_name === repo.full_name) prs = result;
+    } catch (e) {
+      if (selected?.full_name === repo.full_name) prsError = String(e);
+    } finally {
+      if (selected?.full_name === repo.full_name) prsLoading = false;
+    }
+  }
+
+  onMount(() => {
+    checkAuth();
+    const stop = listen<string>("signin-code", async (event) => {
+      signInCode = event.payload;
+      try {
+        await navigator.clipboard.writeText(event.payload);
+      } catch {
+        // Clipboard is a convenience; the code is shown on screen too.
+      }
+      openUrl(DEVICE_URL);
+    });
+    return () => {
+      stop.then((off) => off());
+    };
+  });
+</script>
+
+<header>
+  <h2>Projects</h2>
+  {#if login}
+    <span class="hint">Signed in as <strong>{login}</strong></span>
+    <button onclick={loadRepos} disabled={reposLoading}>
+      {reposLoading ? "Refreshing…" : "Refresh"}
+    </button>
+  {/if}
+</header>
+
+{#if error}
+  <p class="error">{error}</p>
+{/if}
+
+{#if auth === null}
+  <p class="hint">Checking GitHub sign-in…</p>
+{:else if auth.state === "gh_missing"}
+  <div class="card">
+    <p>
+      This app signs in through GitHub's own command-line tool, which isn't installed yet.
+    </p>
+    <button class="primary big" onclick={installCli} disabled={!!busy}>Install GitHub CLI</button>
+    {#if busy}<p class="hint">{busy}</p>{/if}
+  </div>
+{:else if auth.state === "signed_out"}
+  <div class="card">
+    <p>Sign in to see your repos and pull requests.</p>
+    <button class="primary big" onclick={signIn} disabled={!!busy}>Sign in with GitHub</button>
+    {#if signInCode}
+      <p>
+        Enter this code on the GitHub page that just opened (it's also copied to your clipboard):
+      </p>
+      <p class="code">{signInCode}</p>
+    {/if}
+    {#if busy}<p class="hint">{busy}</p>{/if}
+  </div>
+{:else if auth.state === "unreachable"}
+  <div class="card">
+    <p>You're signed in, but GitHub couldn't be reached.</p>
+    <p class="hint">{auth.message}</p>
+    <button class="primary big" onclick={checkAuth}>Try again</button>
+  </div>
+{:else}
+  <div class="columns">
+    <section class="repos">
+      <input type="search" placeholder="Filter repos…" bind:value={filter} />
+      <label class="toggle">
+        <input type="checkbox" bind:checked={onlyWithPrs} />
+        Only repos with open pull requests
+      </label>
+      <p class="hint small">
+        {visibleRepos.length} of {repos.length} repos · {totalOpenPrs} open pull requests
+      </p>
+      <ul>
+        {#each visibleRepos as repo (repo.full_name)}
+          <li>
+            <button
+              class="repo"
+              class:active={selected?.full_name === repo.full_name}
+              onclick={() => selectRepo(repo)}
+            >
+              <span class="repo-name">
+                {repo.owner === login ? repo.name : repo.full_name}
+                {#if repo.is_private}<span class="tag">Private</span>{/if}
+                {#if repo.is_archived}<span class="tag">Archived</span>{/if}
+              </span>
+              {#if repo.open_prs > 0}<span class="count">{repo.open_prs}</span>{/if}
+            </button>
+          </li>
+        {:else}
+          <li class="hint empty">
+            {#if reposLoading}
+              Loading your repos…
+            {:else if repos.length && onlyWithPrs && !filter}
+              No repos have open pull requests right now.
+            {:else}
+              No repos match.
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
+
+    <section class="prs">
+      {#if !selected}
+        <p class="hint">Pick a repo to see its open pull requests.</p>
+      {:else}
+        <h3>
+          {selected.full_name}
+          <button class="link" onclick={() => selected && openUrl(selected.url)}>
+            Open on GitHub
+          </button>
+        </h3>
+        <p class="hint">
+          {selected.description ?? "No description"} · Main branch:
+          <code>{selected.default_branch ?? "none yet"}</code> · Last activity
+          {timeAgo(selected.pushed_at)}
+        </p>
+        {#if prsLoading}
+          <p class="hint">Loading pull requests…</p>
+        {:else if prsError}
+          <p class="error">{prsError}</p>
+        {:else if prs.length === 0}
+          <p class="hint">No open pull requests.</p>
+        {:else}
+          {#each prs as pr (pr.number)}
+            <article>
+              <div class="pr-title">
+                <span class="hint">#{pr.number}</span>
+                <strong>{pr.title}</strong>
+                {#if pr.is_draft}<span class="tag">Draft</span>{/if}
+              </div>
+              <div class="branches">
+                <code>{pr.from_fork && pr.head_owner ? `${pr.head_owner}:` : ""}{pr.head_branch}</code>
+                <span class="hint">→</span>
+                <code>{pr.base_branch}</code>
+              </div>
+              <div class="hint small">
+                By {pr.author} · Updated {timeAgo(pr.updated_at)}
+                <button class="link" onclick={() => openUrl(pr.url)}>View on GitHub</button>
+              </div>
+              {#if pr.from_fork || pr.author !== login}
+                <p class="warning">
+                  {pr.from_fork
+                    ? "This comes from someone else's copy of the repo."
+                    : "This was written by someone else."}
+                  Building it runs their code on your computer.
+                </p>
+              {/if}
+              <WorkspaceActions repo={selected.full_name} number={pr.number} latestSha={pr.head_sha} />
+            </article>
+          {/each}
+        {/if}
+      {/if}
+    </section>
+  </div>
+{/if}
+
+<style>
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  header h2 {
+    margin: 0 auto 0 0;
+  }
+  .card {
+    max-width: 520px;
+    padding: 16px 20px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .code {
+    font: 600 26px Consolas, monospace;
+    letter-spacing: 3px;
+    user-select: all;
+  }
+  .columns {
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    gap: 24px;
+    min-height: 0;
+    flex: 1;
+  }
+  .repos,
+  .prs {
+    overflow: auto;
+    min-height: 0;
+  }
+  .repos {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  input[type="search"] {
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+  }
+  .toggle {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .small {
+    font-size: 12px;
+    margin: 0;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow: auto;
+  }
+  .repo {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .repo:hover {
+    background: var(--hover);
+  }
+  .repo.active {
+    background: var(--selected);
+  }
+  .repo-name {
+    overflow-wrap: anywhere;
+  }
+  .count {
+    min-width: 22px;
+    padding: 1px 6px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+  }
+  .tag {
+    margin-left: 6px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .empty {
+    padding: 10px;
+  }
+  h3 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    overflow-wrap: anywhere;
+  }
+  article {
+    padding: 12px 14px;
+    margin-top: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pr-title {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    overflow-wrap: anywhere;
+  }
+  .branches {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  code {
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--hover);
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .link {
+    border: 0;
+    padding: 0;
+    margin-left: 8px;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 400;
+    cursor: pointer;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .warning {
+    margin: 2px 0 0;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: 12px;
+  }
+</style>
