@@ -29,6 +29,10 @@ fn shell(command: &str) -> Command {
     }
 }
 
+/// Windows setting that stops cmd.exe finding programs in the current folder. Build commands
+/// rely on that (for example "gradlew.bat" in the project), so it is never passed on.
+const NO_CURRENT_DIR: &str = "NoDefaultCurrentDirectoryInExePath";
+
 /// The environment a newly opened terminal would get.
 ///
 /// A running program keeps the environment it started with, so tools installed a moment ago
@@ -155,6 +159,7 @@ pub fn run(
     let mut child = shell(command)
         .current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .env_remove(NO_CURRENT_DIR)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -196,6 +201,7 @@ pub fn launch(dir: &Path, command: &str, env: &Env) -> Result<(), String> {
     let mut cmd = shell(command);
     cmd.current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .env_remove(NO_CURRENT_DIR)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not start it: {e}"))
@@ -312,6 +318,23 @@ mod tests {
             ),
             Ok(false)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_in_the_working_folder_is_found_by_name() {
+        let dir = std::env::temp_dir().join(format!("prtt-runner-bat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello-prtt.bat"), "@echo from the script\r\n").unwrap();
+        // Even when the app itself was started with the setting that hides such scripts.
+        let env = vec![(NO_CURRENT_DIR.to_string(), "1".to_string())];
+        let mut lines = Vec::new();
+        let result = run(&dir, "hello-prtt.bat", &env, &Cancel::default(), &mut |l| {
+            lines.push(l.to_string())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result, Ok(true), "{lines:?}");
+        assert_eq!(lines, vec!["from the script"]);
     }
 
     #[cfg(windows)]

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { builds } from "$lib/buildStore.svelte";
+  import { cleanup } from "$lib/cleanupStore.svelte";
   import Environments from "$lib/Environments.svelte";
   import Projects from "$lib/Projects.svelte";
   import Recipes from "$lib/Recipes.svelte";
@@ -21,7 +22,9 @@
     recipes.load();
     const stopBuilds = builds.start_listening();
     const stopWorkspaces = workspaces.start();
+    const stopCleanup = cleanup.start();
     return () => {
+      stopCleanup();
       stopBuilds();
       stopWorkspaces();
     };

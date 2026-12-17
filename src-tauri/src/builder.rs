@@ -212,6 +212,8 @@ pub struct BuildResult {
 
 pub struct Job<'a> {
     pub folder: &'a Path,
+    /// The user's home folder, where tools keep their leftover folders.
+    pub home: &'a Path,
     pub repo: &'a str,
     pub number: u64,
     pub head_sha: &'a str,
@@ -278,6 +280,8 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
     // Parts that have stopped, with the outcome and reason.
     let mut ended: BTreeMap<String, (Outcome, String)> = BTreeMap::new();
     let mut tests_ran: Vec<String> = Vec::new();
+    // Per tool: leftover folders that were already there before the app installed it.
+    let mut leftovers_before: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (index, step) in job.plan.steps.iter().enumerate() {
         if job.cancel.is_stopped() {
@@ -321,6 +325,14 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
             })
         };
         log(&format!("> {}", step.command));
+        if step.kind == StepKind::Install
+            && let Some(tool) = step.tool.as_deref().and_then(tool_by_id)
+        {
+            leftovers_before.insert(
+                tool.id.clone(),
+                crate::cleanup::existing_leftovers(&tool.leftovers, job.home),
+            );
+        }
         let dir = if step.dir == "." {
             job.folder.to_path_buf()
         } else {
@@ -346,7 +358,8 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 env = machine.fresh_env();
                 let works = machine.succeeds(&tool.check, &env);
                 if ok && works {
-                    if let Err(problem) = job.ledger.record_install(tool, job.repo) {
+                    let existed = leftovers_before.remove(&tool.id).unwrap_or_default();
+                    if let Err(problem) = job.ledger.record_install(tool, job.repo, &existed) {
                         log(&format!("Warning: {problem}"));
                     }
                 } else if works {
@@ -551,6 +564,7 @@ mod tests {
         let events = RefCell::new(Vec::new());
         let job = Job {
             folder: Path::new("repo"),
+            home: &data.0,
             repo: "me/app",
             number: 7,
             head_sha: "abc",
