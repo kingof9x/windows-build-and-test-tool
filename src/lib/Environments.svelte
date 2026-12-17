@@ -28,9 +28,24 @@
 
   const isOpen = (scope: Scope) => cleanup.session?.key === scopeKey(scope);
   const blocked = $derived(builds.busy || !!cleanup.session?.running);
+
+  /** A finished cleanup whose project or tool is no longer listed: its report still needs showing. */
+  const orphan = $derived.by(() => {
+    const scope = cleanup.session?.scope;
+    if (!scope) return null;
+    if ("repo" in scope) return projects.some((p) => p.repo === scope.repo) ? null : scope.repo;
+    const tool = cleanup.tools.find((t) => t.winget_id === scope.tool);
+    return tool ? null : (cleanup.session?.preview?.tools[0]?.name ?? scope.tool);
+  });
 </script>
 
 <h2>Environments</h2>
+{#if orphan}
+  <article>
+    <strong>{orphan}</strong>
+    <CleanupPanel />
+  </article>
+{/if}
 <h3>Projects on this computer</h3>
 <p class="hint">
   Downloads are kept in <code>{workspaces.root}</code>
