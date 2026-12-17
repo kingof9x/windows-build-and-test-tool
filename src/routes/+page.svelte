@@ -2,10 +2,12 @@
   import { onMount } from "svelte";
   import Environments from "$lib/Environments.svelte";
   import Projects from "$lib/Projects.svelte";
+  import Recipes from "$lib/Recipes.svelte";
+  import { recipes } from "$lib/recipeStore.svelte";
   import Setup from "$lib/Setup.svelte";
   import { workspaces } from "$lib/workspaces.svelte";
 
-  const sections = ["Projects", "Environments", "Storage", "Setup"] as const;
+  const sections = ["Projects", "Environments", "Recipes", "Storage", "Setup"] as const;
   type Section = (typeof sections)[number];
 
   const comingSoon: Partial<Record<Section, string>> = {
@@ -14,7 +16,10 @@
 
   let current = $state<Section>("Projects");
 
-  onMount(() => workspaces.start());
+  onMount(() => {
+    recipes.load();
+    return workspaces.start();
+  });
 </script>
 
 <div class="app">
@@ -34,6 +39,8 @@
       <div class="page"><Setup /></div>
     {:else if current === "Environments"}
       <div class="page"><Environments /></div>
+    {:else if current === "Recipes"}
+      <div class="page"><Recipes /></div>
     {:else if current !== "Projects"}
       <div class="page">
         <h2>{current}</h2>
