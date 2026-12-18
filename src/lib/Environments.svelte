@@ -46,7 +46,7 @@
     <CleanupPanel />
   </article>
 {/if}
-<h3>Projects on this computer</h3>
+<h3>Repositories on this computer</h3>
 <p class="hint">
   Downloads are kept in <code>{workspaces.root}</code>
   {#if workspaces.all.length}· {formatSize(total)} in total{/if}
@@ -84,7 +84,7 @@
     {/if}
   </article>
 {:else}
-  <p class="hint">Nothing downloaded. Use Download on a pull request in Projects.</p>
+  <p class="hint">Nothing downloaded. Use Download on a pull request in Repositories.</p>
 {/each}
 
 <h3>Dev tools this app installed</h3>
