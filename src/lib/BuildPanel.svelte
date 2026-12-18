@@ -37,6 +37,21 @@
   let logBox = $state<HTMLElement | null>(null);
   let showLog = $state(true);
 
+  /** Which Copy button was just used ("build" or a part's id), to show "Copied" for a moment. */
+  let copied = $state("");
+  async function copyText(what: string, lines: string[]) {
+    runError = "";
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      copied = what;
+      setTimeout(() => {
+        if (copied === what) copied = "";
+      }, 2000);
+    } catch (e) {
+      runError = `Could not copy: ${e}`;
+    }
+  }
+
   const job = $derived(builds.jobFor(repo, number));
   const result = $derived(builds.resultFor(repo, number));
   const ws = $derived(workspaces.get(repo, number));
@@ -243,6 +258,9 @@
       </ol>
       <div class="row">
         <button onclick={() => (showLog = !showLog)}>{showLog ? "Hide log" : "Show log"}</button>
+        <button onclick={() => copyText("build", job.log)} disabled={job.log.length === 0}>
+          {copied === "build" ? "Copied" : "Copy log"}
+        </button>
       </div>
       {#if showLog}
         <pre class="log" bind:this={logBox}>{job.log.join("\n")}</pre>
@@ -306,6 +324,9 @@
             {/if}
             {#if part.run_note && isRunning}<div class="hint">{part.run_note}</div>{/if}
             {#if outputOf(target.id).length}
+              <button onclick={() => copyText(target.id, outputOf(target.id))}>
+                {copied === target.id ? "Copied" : "Copy output"}
+              </button>
               <pre class="log output">{outputOf(target.id).join("\n")}</pre>
             {/if}
           </div>
