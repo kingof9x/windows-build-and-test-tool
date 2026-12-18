@@ -4,7 +4,8 @@ use crate::ledger::Ledger;
 use crate::recipes::{Recipe, Target, Tool};
 use crate::runner::{self, Cancel, Env};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -206,6 +207,70 @@ pub struct TargetResult {
     pub detail: String,
     /// Whether its automated tests ran (some parts have none).
     pub tests_ran: bool,
+    /// The command that went wrong and what it printed, when one did.
+    #[serde(default)]
+    pub failure: Option<Failure>,
+}
+
+/// How many of a failed command's last lines are kept with the result.
+pub const FAILURE_LINES: usize = 40;
+
+/// Everything needed to look into a failed command without the app.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Failure {
+    /// What the step was for, e.g. "Server: set up" or "Install Java 17".
+    pub step: String,
+    pub command: String,
+    /// The folder the command ran in.
+    pub folder: String,
+    /// The number the command ended with. None when it could not be started at all.
+    pub exit_code: Option<i32>,
+    /// The last lines it printed, oldest first.
+    pub last_lines: Vec<String>,
+}
+
+/// A plain-text report of one failed part, ready to paste to a person or an agent.
+/// `computer` holds lines describing this computer (Windows and tool versions).
+pub fn failure_report(
+    result: &BuildResult,
+    target: &TargetResult,
+    computer: &[String],
+    log_file: &str,
+) -> String {
+    let mut out = vec![
+        format!(
+            "Build failure: {} in {} pull request #{}",
+            target.name, result.repo, result.number
+        ),
+        format!("Commit: {}", result.head_sha),
+        format!("Result: {:?}. {}", target.outcome, target.detail)
+            .trim_end()
+            .to_string(),
+    ];
+    if let Some(failure) = &target.failure {
+        out.push(String::new());
+        out.push(format!("Step: {}", failure.step));
+        out.push(format!("Command: {}", failure.command));
+        out.push(format!("Folder: {}", failure.folder));
+        out.push(match failure.exit_code {
+            Some(code) => format!("Exit code: {code}"),
+            None => "Exit code: none (the command could not be started)".to_string(),
+        });
+        out.push(String::new());
+        out.push(format!(
+            "Last {} lines of output:",
+            failure.last_lines.len()
+        ));
+        out.extend(failure.last_lines.iter().cloned());
+    }
+    if !computer.is_empty() {
+        out.push(String::new());
+        out.push("This computer:".to_string());
+        out.extend(computer.iter().cloned());
+    }
+    out.push(String::new());
+    out.push(format!("Full log: {log_file}"));
+    out.join("\n")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -246,10 +311,20 @@ pub trait Machine {
         on_line: &mut dyn FnMut(&str),
     ) -> Result<bool, String>;
     fn succeeds(&mut self, command: &str, env: &Env) -> bool;
+    /// The number the most recent `run` command ended with, if it started.
+    fn last_exit_code(&self) -> Option<i32> {
+        None
+    }
 }
 
-pub struct RealMachine;
+#[derive(Default)]
+pub struct RealMachine {
+    last_code: Option<i32>,
+}
 impl Machine for RealMachine {
+    fn last_exit_code(&self) -> Option<i32> {
+        self.last_code
+    }
     fn fresh_env(&mut self) -> Env {
         runner::fresh_env()
     }
@@ -261,10 +336,35 @@ impl Machine for RealMachine {
         cancel: &Cancel,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<bool, String> {
-        runner::run(dir, command, env, cancel, on_line)
+        self.last_code = None;
+        let (ok, code) = runner::run_with_code(dir, command, env, cancel, on_line)?;
+        self.last_code = code;
+        Ok(ok)
     }
     fn succeeds(&mut self, command: &str, env: &Env) -> bool {
         runner::succeeds(command, env)
+    }
+}
+
+/// Turns build events into the lines of a saved log, the same way the screen shows them.
+pub fn log_lines(plan: &Plan, event: &BuildEvent) -> Vec<String> {
+    let label = |index: &usize| plan.steps.get(*index).map_or("Step", |s| s.label.as_str());
+    match event {
+        BuildEvent::StepStarted { index } => {
+            vec![String::new(), format!("── {} ──", label(index))]
+        }
+        BuildEvent::Log { line, .. } => vec![line.clone()],
+        BuildEvent::StepSkipped { index, reason } => {
+            vec![
+                String::new(),
+                format!("── {}: skipped ──", label(index)),
+                reason.clone(),
+            ]
+        }
+        BuildEvent::StepFinished { index, ok: false } => {
+            vec![format!("✗ {} failed", label(index))]
+        }
+        BuildEvent::StepFinished { .. } => Vec::new(),
     }
 }
 
@@ -291,6 +391,9 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
     // Parts that have stopped, with the outcome and reason.
     let mut ended: BTreeMap<String, (Outcome, String)> = BTreeMap::new();
     let mut tests_ran: Vec<String> = Vec::new();
+    // What went wrong, per part, and per tool that could not be installed or set up.
+    let mut failures: BTreeMap<String, Failure> = BTreeMap::new();
+    let mut tool_failures: BTreeMap<String, Failure> = BTreeMap::new();
     // Per tool: leftover folders that were already there before the app installed it.
     let mut leftovers_before: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -316,6 +419,11 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                     Some(format!("Skipped because an earlier step failed: {reason}"))
                 } else if let Some(reason) = target.tools.iter().find_map(|id| unusable.get(id)) {
                     ended.insert(target_id.clone(), (Outcome::Skipped, reason.clone()));
+                    // Carry the tool's own failure over, so the part shows why it was skipped.
+                    if let Some(failure) = target.tools.iter().find_map(|id| tool_failures.get(id))
+                    {
+                        failures.insert(target_id.clone(), failure.clone());
+                    }
                     Some(reason.clone())
                 } else {
                     None
@@ -329,7 +437,13 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
         }
 
         emit(BuildEvent::StepStarted { index });
+        let tail: RefCell<VecDeque<String>> = RefCell::new(VecDeque::new());
         let mut log = |line: &str| {
+            let mut tail = tail.borrow_mut();
+            if tail.len() == FAILURE_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line.to_string());
             emit(BuildEvent::Log {
                 index,
                 line: line.to_string(),
@@ -350,6 +464,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
             job.folder.join(&step.dir)
         };
         let ran = machine.run(&dir, &step.command, &env, job.cancel, &mut log);
+        let started = ran.is_ok();
         let mut ok = match ran {
             Ok(ok) => ok,
             Err(problem) => {
@@ -357,6 +472,19 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 false
             }
         };
+        // Kept only if the step turns out to have really failed (see below).
+        let failure = (!ok).then(|| Failure {
+            step: step.label.clone(),
+            command: step.command.clone(),
+            folder: dir.to_string_lossy().into_owned(),
+            exit_code: if started {
+                machine.last_exit_code()
+            } else {
+                None
+            },
+            // The first line is the command itself, which has its own field.
+            last_lines: tail.borrow().iter().skip(1).cloned().collect(),
+        });
 
         match step.kind {
             StepKind::Install => {
@@ -424,6 +552,20 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 }
             }
         }
+        if let Some(failure) = failure
+            && !job.cancel.is_stopped()
+        {
+            match (&step.tool, &step.target) {
+                // A tool only counts as failed if it ended up unusable.
+                (Some(tool), _) if unusable.contains_key(tool) => {
+                    tool_failures.insert(tool.clone(), failure);
+                }
+                (_, Some(target)) => {
+                    failures.insert(target.clone(), failure);
+                }
+                _ => {}
+            }
+        }
         emit(BuildEvent::StepFinished { index, ok });
     }
 
@@ -456,6 +598,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 outcome,
                 detail,
                 tests_ran: tests_ran.contains(&target.id),
+                failure: failures.get(&target.id).cloned(),
             }
         })
         .collect();
@@ -503,6 +646,50 @@ mod tests {
         recipe
     }
 
+    #[test]
+    fn results_saved_before_failure_details_still_load() {
+        let old = r#"{"repo":"me/app","number":7,"head_sha":"abc","finished_at":1,"all_passed":false,
+          "targets":[{"id":"app","name":"App","outcome":"failed","detail":"x failed.","tests_ran":false}]}"#;
+        let result: BuildResult = serde_json::from_str(old).unwrap();
+        assert_eq!(result.targets[0].failure, None);
+    }
+
+    #[test]
+    fn the_saved_log_reads_like_the_one_on_screen() {
+        let recipe = two_part_recipe();
+        let plan = make_plan(&recipe, &ids(&["app"]), &|_| true).unwrap();
+        let lines: Vec<String> = [
+            BuildEvent::StepStarted { index: 0 },
+            BuildEvent::Log {
+                index: 0,
+                line: "> cargo fetch".into(),
+            },
+            BuildEvent::StepFinished {
+                index: 0,
+                ok: false,
+            },
+            BuildEvent::StepSkipped {
+                index: 1,
+                reason: "An earlier step failed.".into(),
+            },
+        ]
+        .iter()
+        .flat_map(|event| log_lines(&plan, event))
+        .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "",
+                "── App: set up ──",
+                "> cargo fetch",
+                "✗ App: set up failed",
+                "",
+                "── App: build: skipped ──",
+                "An earlier step failed.",
+            ]
+        );
+    }
+
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -547,6 +734,9 @@ mod tests {
         }
         fn succeeds(&mut self, command: &str, _: &Env) -> bool {
             self.installed_checks.contains(&command)
+        }
+        fn last_exit_code(&self) -> Option<i32> {
+            Some(7)
         }
     }
 
@@ -716,6 +906,38 @@ mod tests {
         assert!(!run.result.all_passed);
         assert!(!run.ran.contains(&"repo|cargo test".to_string()));
         assert!(run.result.targets[0].detail.contains("cargo build"));
+
+        // The failed part says exactly what went wrong; the passing one has nothing to say.
+        let failure = run.result.targets[0]
+            .failure
+            .clone()
+            .expect("failure recorded");
+        assert_eq!(failure.command, "cargo build");
+        assert_eq!(failure.step, "App: build");
+        assert!(failure.folder.ends_with("repo"));
+        assert_eq!(failure.exit_code, Some(7));
+        assert_eq!(failure.last_lines, vec!["some output"]);
+        assert_eq!(run.result.targets[1].failure, None);
+
+        let report = failure_report(
+            &run.result,
+            &run.result.targets[0],
+            &["Windows 11".to_string()],
+            "C:/logs/pr-7.log.txt",
+        );
+        for expected in [
+            "me/app pull request #7",
+            "Command: cargo build",
+            "Exit code: 7",
+            "some output",
+            "Windows 11",
+            "Full log: C:/logs/pr-7.log.txt",
+        ] {
+            assert!(
+                report.contains(expected),
+                "missing {expected:?} in:\n{report}"
+            );
+        }
         assert!(run.events.iter().any(|e| matches!(e, BuildEvent::StepSkipped { reason, .. } if reason.contains("earlier step failed"))));
     }
 
@@ -747,6 +969,13 @@ mod tests {
                 .detail
                 .contains("could not be installed")
         );
+        // The skipped part carries winget's own failure, so the reason isn't lost.
+        let failure = run.result.targets[0]
+            .failure
+            .clone()
+            .expect("failure recorded");
+        assert!(failure.command.starts_with("winget install"));
+        assert_eq!(failure.last_lines, vec!["some output"]);
         assert_eq!(run.ran.len(), 1, "only the install was attempted");
         assert!(run.recorded.is_empty());
     }

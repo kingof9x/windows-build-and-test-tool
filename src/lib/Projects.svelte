@@ -58,6 +58,31 @@
 
   let repos = $state<Repo[]>([]);
   let reposLoading = $state(false);
+
+  // Auto refresh: off unless ticked. Both the tick and the interval are remembered.
+  const REFRESH_EVERY = { 30: "30 seconds", 60: "1 minute", 120: "2 minutes", 300: "5 minutes", 600: "10 minutes" };
+  const AUTO_STORAGE = "prtt-auto-refresh";
+  const savedAuto = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(AUTO_STORAGE) ?? "{}");
+      return { on: saved.on === true, seconds: saved.seconds in REFRESH_EVERY ? Number(saved.seconds) : 120 };
+    } catch {
+      return { on: false, seconds: 120 };
+    }
+  })();
+  let autoRefresh = $state(savedAuto.on);
+  let autoSeconds = $state(savedAuto.seconds);
+  $effect(() => {
+    localStorage.setItem(AUTO_STORAGE, JSON.stringify({ on: autoRefresh, seconds: autoSeconds }));
+  });
+  $effect(() => {
+    if (!autoRefresh || auth?.state !== "signed_in") return;
+    const timer = setInterval(() => {
+      // Skip a turn while a refresh is still running.
+      if (!reposLoading) loadRepos();
+    }, autoSeconds * 1000);
+    return () => clearInterval(timer);
+  });
   let filter = $state("");
   let onlyWithPrs = $state(true);
 
@@ -213,6 +238,15 @@
 <header>
   <h2>Repositories</h2>
   {#if login}
+    <label class="auto hint">
+      <input type="checkbox" bind:checked={autoRefresh} />
+      Auto refresh every
+      <select bind:value={autoSeconds} disabled={!autoRefresh}>
+        {#each Object.entries(REFRESH_EVERY) as [seconds, words] (seconds)}
+          <option value={Number(seconds)}>{words}</option>
+        {/each}
+      </select>
+    </label>
     <span class="hint">Signed in as <strong>{login}</strong></span>
     <button onclick={loadRepos} disabled={reposLoading}>
       {reposLoading ? "Refreshing…" : "Refresh"}
@@ -405,6 +439,19 @@
   }
   header h2 {
     margin: 0 auto 0 0;
+  }
+  .auto {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .auto select {
+    padding: 3px 6px;
+    font: inherit;
+    color: var(--text, inherit);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
   }
   .card {
     max-width: 520px;

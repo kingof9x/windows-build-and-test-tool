@@ -49,6 +49,21 @@ fn is_copy_of(key: &str, repo: &str, target: &str) -> bool {
 }
 
 impl RunningApps {
+    /// Stops every part of one pull request that is running. A running program keeps its
+    /// files locked on Windows, which makes a rebuild of that folder fail.
+    pub fn stop_pull_request(&self, repo: &str, number: u64) -> usize {
+        let prefix = format!("{repo}#{number}#");
+        let keys: Vec<String> = self
+            .apps
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        keys.iter().filter(|key| self.stop(key)).count()
+    }
+
     /// Stops every running copy of this part of this repo, whichever pull request it came
     /// from, so a new copy can take its place. Returns how many were stopped.
     pub fn stop_copies(&self, repo: &str, target: &str) -> usize {
@@ -231,6 +246,15 @@ mod tests {
         apps.add(key("me/app", 5, "server"), start());
         apps.add(key("me/app", 6, "server"), start());
         apps.add(key("me/app", 5, "web"), start());
+
+        // Building pull request 5 again stops its parts, and only its parts.
+        apps.add(key("me/app", 50, "server"), start());
+        assert_eq!(apps.stop_pull_request("me/app", 5), 2);
+        assert!(apps.is_running(&key("me/app", 6, "server")));
+        assert!(apps.is_running(&key("me/app", 50, "server")));
+        apps.add(key("me/app", 5, "server"), start());
+        apps.add(key("me/app", 5, "web"), start());
+        apps.stop(&key("me/app", 50, "server"));
 
         assert_eq!(apps.stop_copies("me/app", "server"), 2);
         assert!(!apps.is_running(&key("me/app", 5, "server")));
