@@ -72,6 +72,10 @@ pub struct Tool {
     /// What to tell the user when the tool can't be installed automatically.
     #[serde(default)]
     pub manual_install: Option<String>,
+    /// What the user has to do once by hand after installing before the tool is ready,
+    /// e.g. "Open Android Studio once and finish its setup wizard".
+    #[serde(default)]
+    pub setup_hint: Option<String>,
     /// Commands to run once after installing.
     #[serde(default)]
     pub after_install: Vec<String>,

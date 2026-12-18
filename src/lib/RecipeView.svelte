@@ -81,6 +81,9 @@
         {#if !tool.winget_id && tool.manual_install}
           <div class="hint">How to install: {tool.manual_install}</div>
         {/if}
+        {#if tool.setup_hint}
+          <div class="hint">One-time setup: {tool.setup_hint}</div>
+        {/if}
         {@render commands("After installing", tool.after_install)}
         {@render commands("Before uninstalling", tool.before_uninstall)}
         {#if tool.leftovers.length}

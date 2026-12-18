@@ -135,7 +135,8 @@ fn forward_lines(source: impl Read + Send + 'static, lines: mpsc::Sender<String>
                 .rsplit('\r')
                 .next()
                 .unwrap_or("");
-            let shortened: String = line.chars().take(2000).collect();
+            // Colour codes would show up as stray characters in the app's logs.
+            let shortened: String = strip_colour_codes(line).chars().take(2000).collect();
             if lines.send(shortened).is_err() {
                 break;
             }
@@ -328,6 +329,16 @@ mod tests {
         };
         assert_eq!(run("exit 3"), Ok((false, Some(3))));
         assert_eq!(run("echo fine"), Ok((true, Some(0))));
+    }
+
+    #[test]
+    fn build_output_has_its_colour_codes_removed() {
+        let (sender, receiver) = mpsc::channel();
+        let output =
+            std::io::Cursor::new(b"\x1b[36mvite v8\x1b[39m building\r\nplain line\n".to_vec());
+        forward_lines(output, sender);
+        let lines: Vec<String> = receiver.iter().collect();
+        assert_eq!(lines, vec!["vite v8 building", "plain line"]);
     }
 
     #[test]

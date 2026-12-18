@@ -80,9 +80,71 @@ pub fn present_targets(recipe: &Recipe, folder: &Path) -> Vec<String> {
     recipe
         .targets
         .iter()
-        .filter(|t| t.working_dir == "." || folder.join(&t.working_dir).is_dir())
+        .filter(|t| {
+            t.working_dir == "."
+                || (folder.join(&t.working_dir).is_dir() && has_repo_files(folder, &t.working_dir))
+        })
         .map(|t| t.id.clone())
         .collect()
+}
+
+/// Folders that hold build output or downloaded packages, not a part's own source.
+const OUTPUT_FOLDERS: [&str; 6] = ["target", "node_modules", "build", "dist", "out", ".gradle"];
+
+/// Whether a folder holds source files that belong to the repo. A folder with only build
+/// output in it doesn't make a part present, whether that output is a leftover on disk or
+/// was committed to the repo by mistake. Outside a git download this can't be told, so the
+/// folder existing is enough there.
+fn has_repo_files(folder: &Path, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    let mut args = vec!["ls-files".to_string(), "--".to_string(), dir.to_string()];
+    args.extend(
+        OUTPUT_FOLDERS
+            .iter()
+            .map(|output| format!(":(exclude){dir}/{output}")),
+    );
+    let listed = crate::proc::hidden("git")
+        .current_dir(folder)
+        .args(&args)
+        .output();
+    match listed {
+        Ok(output) if output.status.success() => !output.stdout.trim_ascii().is_empty(),
+        _ => true,
+    }
+}
+
+/// What to tell the user when a tool was installed (or already was) but still doesn't pass
+/// its check. `already_there` is true when winget said the package was installed before.
+fn not_ready_message(tool: &Tool, installed_now: bool, already_there: bool) -> String {
+    let hint = tool
+        .setup_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty());
+    if already_there {
+        format!(
+            "{} is already installed on this computer, but it isn't ready to use: its check (`{}`) still fails. Nothing needs removing. {}",
+            tool.name,
+            tool.check,
+            hint.unwrap_or("It probably needs a one-time setup: open it once, finish any setup it asks for, then build again.")
+        )
+    } else if installed_now {
+        match hint {
+            Some(hint) => format!(
+                "{} was installed, but it isn't ready to use yet. {hint} Then build again.",
+                tool.name
+            ),
+            None => format!(
+                "{} was installed but isn't detected yet. Restart this app (or the computer) and try again.",
+                tool.name
+            ),
+        }
+    } else {
+        format!(
+            "{} could not be installed. winget's own message is in the lines above.",
+            tool.name
+        )
+    }
 }
 
 /// The winget command that installs a tool. Ids and options were validated when the recipe
@@ -509,17 +571,12 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                     );
                     ok = true;
                 } else if !job.cancel.is_stopped() {
-                    let reason = if ok {
-                        format!(
-                            "{} was installed but isn't detected yet. Restart this app (or the computer) and try again.",
-                            tool.name
-                        )
-                    } else {
-                        format!(
-                            "{} could not be installed. See the log for winget's message.",
-                            tool.name
-                        )
-                    };
+                    // winget says so in words when the package was on the computer already.
+                    let already_there = tail
+                        .borrow()
+                        .iter()
+                        .any(|line| line.to_lowercase().contains("already installed"));
+                    let reason = not_ready_message(tool, ok, already_there);
                     log(&reason);
                     unusable.insert(tool.id.clone(), reason);
                     ok = false;
@@ -804,6 +861,62 @@ mod tests {
         );
         std::fs::create_dir_all(dir.0.join("web")).unwrap();
         assert_eq!(present_targets(&recipe, &dir.0).len(), 2);
+    }
+
+    #[test]
+    fn a_folder_with_only_leftovers_does_not_make_a_part_present() {
+        let dir = TempDir::new("builder-present-git");
+        let git = |args: &[&str]| {
+            assert!(
+                crate::proc::hidden("git")
+                    .current_dir(&dir.0)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        let mut recipe = two_part_recipe();
+        recipe.targets[0].working_dir = "cli".into();
+        std::fs::create_dir_all(dir.0.join("web")).unwrap();
+        std::fs::write(dir.0.join("web").join("package.json"), "{}").unwrap();
+        // "cli" holds nothing but build output that isn't part of the repo.
+        std::fs::create_dir_all(dir.0.join("cli").join("target")).unwrap();
+        std::fs::write(dir.0.join("cli").join("target").join("junk"), "x").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "web"]);
+        assert_eq!(present_targets(&recipe, &dir.0), vec!["web".to_string()]);
+        // The same holds when that build output was committed to the repo by mistake.
+        git(&["add", "cli"]);
+        assert_eq!(present_targets(&recipe, &dir.0), vec!["web".to_string()]);
+        // Real source in the folder makes the part present.
+        std::fs::write(dir.0.join("cli").join("Cargo.toml"), "[package]").unwrap();
+        git(&["add", "cli"]);
+        assert_eq!(present_targets(&recipe, &dir.0).len(), 2);
+    }
+
+    #[test]
+    fn a_tool_that_is_installed_but_not_ready_says_what_to_do() {
+        let mut tool = Tool {
+            name: "Android SDK (via Android Studio)".into(),
+            check: "check-sdk".into(),
+            ..Tool::default()
+        };
+        // Already on the computer: nothing to remove, and a general pointer.
+        let message = not_ready_message(&tool, false, true);
+        assert!(message.contains("already installed"));
+        assert!(message.contains("Nothing needs removing"));
+        assert!(message.contains("check-sdk"));
+        assert!(message.contains("open it once"));
+        // With a hint from the recipe, the hint is what the user is told.
+        tool.setup_hint = Some("Open Android Studio once and finish its setup wizard.".into());
+        let message = not_ready_message(&tool, false, true);
+        assert!(message.contains("finish its setup wizard"));
+        assert!(!message.contains("open it once"));
+        assert!(not_ready_message(&tool, true, false).contains("finish its setup wizard"));
+        // A real install failure still says so.
+        assert!(not_ready_message(&tool, false, false).contains("could not be installed"));
     }
 
     #[test]

@@ -49,6 +49,7 @@ Reply with ONE JSON object and nothing else (no code fence, no commentary), in t
       "winget_id": "exact winget package id, e.g. Rustlang.Rustup, or null if unsure or not on winget",
       "winget_override": "extra options for the tool's own installer, or null (e.g. Visual Studio workloads)",
       "manual_install": "plain-English install instructions; required when winget_id is null, else null",
+      "setup_hint": "if the tool only passes its check after a one-time step done by hand (e.g. opening it once so it downloads its SDK), say what to do in one plain sentence; else null",
       "after_install": ["commands to run once after installing, e.g. rustup target add ..."],
       "before_uninstall": ["commands to run before uninstalling, usually empty"],
       "leftovers": ["folders the tool leaves behind after uninstall, inside the home folder, written like ~/.cargo"]
