@@ -11,6 +11,8 @@ export type Tool = {
   manual_install: string | null;
   /** A one-time step done by hand before the tool is ready. */
   setup_hint?: string | null;
+  /** Settings the recipe's commands need to find the tool, e.g. ANDROID_HOME. */
+  env?: Record<string, string>;
   after_install: string[];
   before_uninstall: string[];
   leftovers: string[];

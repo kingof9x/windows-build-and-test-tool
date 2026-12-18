@@ -370,6 +370,10 @@
                   {target.failure.exit_code ?? "none (the command could not be started)"}
                 </span>
               </div>
+              {#if target.failure.first_error?.length}
+                <div class="hint">Where it first went wrong:</div>
+                <pre class="log output">{target.failure.first_error.join("\n")}</pre>
+              {/if}
               {#if target.failure.last_lines.length}
                 <div class="hint">The last {target.failure.last_lines.length} lines it printed:</div>
                 <pre class="log output">{target.failure.last_lines.join("\n")}</pre>
