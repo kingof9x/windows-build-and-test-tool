@@ -9,6 +9,8 @@ export type Tool = {
   winget_id: string | null;
   winget_override: string | null;
   manual_install: string | null;
+  /** A one-time step done by hand before the tool is ready. */
+  setup_hint?: string | null;
   after_install: string[];
   before_uninstall: string[];
   leftovers: string[];
