@@ -182,6 +182,10 @@
       });
       // Ignore the answer if the user has clicked a different repo meanwhile.
       if (selected?.full_name === repo.full_name) prs = result;
+      // This list is newer than the repo list's count, so the count follows it. Right after
+      // a merge GitHub can still report the old count for a moment.
+      const open = result.filter((pr) => pr.state === "open").length;
+      repos = repos.map((r) => (r.full_name === repo.full_name ? { ...r, open_prs: open } : r));
     } catch (e) {
       if (selected?.full_name === repo.full_name) prsError = String(e);
     } finally {
@@ -207,7 +211,7 @@
 </script>
 
 <header>
-  <h2>Projects</h2>
+  <h2>Repositories</h2>
   {#if login}
     <span class="hint">Signed in as <strong>{login}</strong></span>
     <button onclick={loadRepos} disabled={reposLoading}>
@@ -377,7 +381,11 @@
                 <MergePanel
                   repo={selected.full_name}
                   number={pr.number}
-                  onMerged={() => loadRepos()}
+                  onMerged={() => {
+                    loadRepos();
+                    // GitHub can take a few seconds to stop listing it as open.
+                    setTimeout(loadRepos, 5000);
+                  }}
                 />
               {/if}
             </article>

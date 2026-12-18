@@ -11,10 +11,10 @@
   import { storage } from "$lib/storageStore.svelte";
   import { workspaces } from "$lib/workspaces.svelte";
 
-  const sections = ["Projects", "Environments", "Recipes", "Storage", "Setup"] as const;
+  const sections = ["Repositories", "Environments", "Recipes", "Storage", "Setup"] as const;
   type Section = (typeof sections)[number];
 
-  let current = $state<Section>("Projects");
+  let current = $state<Section>("Repositories");
 
   onMount(() => {
     recipes.load();
@@ -42,8 +42,8 @@
   </nav>
 
   <main>
-    <!-- Projects stays loaded so switching sections doesn't refetch everything. -->
-    <div class="page" hidden={current !== "Projects"}><Projects /></div>
+    <!-- Repositories stays loaded so switching sections doesn't refetch everything. -->
+    <div class="page" hidden={current !== "Repositories"}><Projects /></div>
     {#if current === "Setup"}
       <div class="page"><Setup /></div>
     {:else if current === "Environments"}

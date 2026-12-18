@@ -31,7 +31,7 @@
   </article>
 {:else}
   <p class="hint">
-    No recipes yet. Download a pull request in Projects, then use "Ask Claude what it needs".
+    No recipes yet. Download a pull request in Repositories, then use "Ask Claude what it needs".
   </p>
 {/each}
 
