@@ -340,6 +340,17 @@ pub struct PullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub url: String,
+    /// "open", "merged" or "closed" (closed without merging).
+    pub state: String,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    /// The commit on the main branch that the merge produced.
+    pub merge_commit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Oid {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -357,9 +368,13 @@ struct PrNode {
     created_at: String,
     updated_at: String,
     url: String,
+    state: String,
+    merged_at: Option<String>,
+    closed_at: Option<String>,
+    merge_commit: Option<Oid>,
 }
 
-const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,headRefOid,createdAt,updatedAt,url";
+const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,isCrossRepository,headRepositoryOwner,headRefOid,createdAt,updatedAt,url,state,mergedAt,closedAt,mergeCommit";
 
 pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
     let nodes: Vec<PrNode> =
@@ -380,8 +395,44 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
             created_at: n.created_at,
             updated_at: n.updated_at,
             url: n.url,
+            state: n.state.to_lowercase(),
+            merged_at: n.merged_at,
+            closed_at: n.closed_at,
+            merge_commit: n.merge_commit.map(|c| c.oid),
         })
         .collect())
+}
+
+/// How many merged or closed pull requests are fetched for a repo.
+const PAST_LIMIT: &str = "50";
+
+/// The commit a download of this pull request should be taken at: the merge commit for a
+/// merged pull request (the repo as it was right after the merge), otherwise None, meaning
+/// the pull request's own branch.
+pub fn commit_to_download(pr: &PullRequest) -> Option<&str> {
+    (pr.state == "merged")
+        .then_some(pr.merge_commit.as_deref())
+        .flatten()
+        .filter(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// One pull request, whatever its state.
+pub fn pull_request(full_name: &str, number: u64) -> Result<PullRequest, String> {
+    if !is_valid_repo_name(full_name) {
+        return Err(format!("\"{full_name}\" is not a valid repo name."));
+    }
+    let json = gh(&[
+        "pr",
+        "view",
+        &number.to_string(),
+        "--repo",
+        full_name,
+        "--json",
+        PR_FIELDS,
+    ])?;
+    parse_pull_requests(&format!("[{json}]"))?
+        .pop()
+        .ok_or_else(|| "GitHub sent no pull request.".to_string())
 }
 
 /// True for "owner/name" made only of characters GitHub allows, so it is safe to pass to gh.
@@ -398,8 +449,10 @@ pub fn is_valid_repo_name(full_name: &str) -> bool {
     matches!(full_name.split('/').collect::<Vec<_>>()[..], [owner, name] if ok(owner) && ok(name))
 }
 
-/// Open pull requests for one repo ("owner/name"), lowest number (oldest) first.
-pub fn list_pull_requests(full_name: &str) -> Result<Vec<PullRequest>, String> {
+/// Pull requests for one repo ("owner/name"), lowest number (oldest) first: every open one,
+/// the most recent merged or closed ones, and any in `also` (those with files on this
+/// computer) however old they are.
+pub fn list_pull_requests(full_name: &str, also: &[u64]) -> Result<Vec<PullRequest>, String> {
     if !is_valid_repo_name(full_name) {
         return Err(format!("\"{full_name}\" is not a valid repo name."));
     }
@@ -407,7 +460,20 @@ pub fn list_pull_requests(full_name: &str) -> Result<Vec<PullRequest>, String> {
         "pr", "list", "--repo", full_name, "--state", "open", "--limit", "200", "--json", PR_FIELDS,
     ])?;
     let mut prs = parse_pull_requests(&json)?;
+    // "closed" on GitHub covers both merged and closed without merging.
+    let past = gh(&[
+        "pr", "list", "--repo", full_name, "--state", "closed", "--limit", PAST_LIMIT, "--json",
+        PR_FIELDS,
+    ])?;
+    prs.extend(parse_pull_requests(&past)?);
+    for number in also {
+        if !prs.iter().any(|pr| pr.number == *number) {
+            // A download whose pull request can't be found is simply not listed here.
+            prs.extend(pull_request(full_name, *number).ok());
+        }
+    }
     prs.sort_by_key(|pr| pr.number);
+    prs.dedup_by_key(|pr| pr.number);
     Ok(prs)
 }
 
@@ -473,9 +539,12 @@ mod tests {
         let json = r#"[
           {"number":7,"title":"Fix crash","author":{"login":"me"},"headRefName":"fix/crash","baseRefName":"main",
            "isDraft":false,"isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"headRefOid":"aaa111",
+           "state":"OPEN","mergedAt":null,"closedAt":null,"mergeCommit":null,
            "createdAt":"2026-12-01T09:30:00Z","updatedAt":"2026-12-10T08:00:00Z","url":"https://github.com/me/app/pull/7"},
           {"number":9,"title":"Outside change","author":null,"headRefName":"patch-1","baseRefName":"main",
            "isDraft":true,"isCrossRepository":true,"headRepositoryOwner":null,"headRefOid":"bbb222",
+           "state":"MERGED","mergedAt":"2026-12-11T08:00:00Z","closedAt":"2026-12-11T08:00:00Z",
+           "mergeCommit":{"oid":"a4d7f53a4d7f53a4d7f53a4d7f53a4d7f53a4d7f"},
            "createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-11T08:00:00Z","url":"https://github.com/me/app/pull/9"}
         ]"#;
         let prs = parse_pull_requests(json).unwrap();
@@ -487,6 +556,24 @@ mod tests {
         assert!(!prs[0].from_fork);
         assert_eq!(prs[1].author, "ghost");
         assert!(prs[1].from_fork && prs[1].is_draft);
+
+        // An open pull request is downloaded as its own branch.
+        assert_eq!(prs[0].state, "open");
+        assert_eq!(commit_to_download(&prs[0]), None);
+        // A merged one is downloaded as the repo was right after the merge.
+        assert_eq!(prs[1].state, "merged");
+        assert_eq!(prs[1].merged_at.as_deref(), Some("2026-12-11T08:00:00Z"));
+        assert_eq!(
+            commit_to_download(&prs[1]),
+            Some("a4d7f53a4d7f53a4d7f53a4d7f53a4d7f53a4d7f")
+        );
+        // Closed without merging has no merge to go back to, and odd text is never passed on.
+        let mut closed = prs[1].clone();
+        closed.state = "closed".into();
+        assert_eq!(commit_to_download(&closed), None);
+        let mut odd = prs[1].clone();
+        odd.merge_commit = Some("--upload-pack=x".into());
+        assert_eq!(commit_to_download(&odd), None);
     }
 
     #[test]
@@ -518,7 +605,7 @@ mod tests {
             .iter()
             .find(|r| r.open_prs > 0)
             .expect("no repo with open PRs");
-        let prs = list_pull_requests(&with_prs.full_name).unwrap();
+        let prs = list_pull_requests(&with_prs.full_name, &[]).unwrap();
         println!(
             "{}: {} open PRs (repo list said {})",
             with_prs.full_name,

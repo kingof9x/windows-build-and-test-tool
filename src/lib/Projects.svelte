@@ -43,6 +43,10 @@
     created_at: string;
     updated_at: string;
     url: string;
+    state: "open" | "merged" | "closed";
+    merged_at: string | null;
+    closed_at: string | null;
+    merge_commit: string | null;
   };
 
   const DEVICE_URL = "https://github.com/login/device";
@@ -75,6 +79,14 @@
   let sortKey = $state<SortKey>(savedSort && savedSort in SORTS ? (savedSort as SortKey) : "number_asc");
   $effect(() => localStorage.setItem(SORT_STORAGE, sortKey));
 
+  // Merged and closed pull requests are hidden once their files are gone, unless asked for.
+  const SHOW_PAST_STORAGE = "prtt-show-merged";
+  let showPast = $state(localStorage.getItem(SHOW_PAST_STORAGE) === "1");
+  $effect(() => localStorage.setItem(SHOW_PAST_STORAGE, showPast ? "1" : "0"));
+
+  const hasFiles = (pr: PullRequest) => !!selected && !!workspaces.get(selected.full_name, pr.number);
+  const pastCount = $derived(prs.filter((pr) => pr.state !== "open").length);
+
   const sortedPrs = $derived.by(() => {
     // GitHub's dates are written so that plain text order is date order.
     const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -87,6 +99,9 @@
     };
     return [...prs].sort(order[sortKey]);
   });
+  const visiblePrs = $derived(
+    sortedPrs.filter((pr) => pr.state === "open" || showPast || hasFiles(pr)),
+  );
   let prsError = $state("");
 
   const login = $derived(auth?.state === "signed_in" ? auth.login : "");
@@ -144,6 +159,8 @@
       repos = await invoke<Repo[]>("github_list_repos");
       if (selected) {
         selected = repos.find((r) => r.full_name === selected?.full_name) ?? null;
+        // Refresh the open repo's pull requests too, keeping the list on screen meanwhile.
+        if (selected) await selectRepo(selected, true);
       }
     } catch (e) {
       error = String(e);
@@ -152,11 +169,13 @@
     }
   }
 
-  async function selectRepo(repo: Repo) {
+  async function selectRepo(repo: Repo, keepList = false) {
     selected = repo;
-    prs = [];
     prsError = "";
-    prsLoading = true;
+    if (!keepList) {
+      prs = [];
+      prsLoading = true;
+    }
     try {
       const result = await invoke<PullRequest[]>("github_list_pull_requests", {
         repo: repo.full_name,
@@ -290,22 +309,35 @@
         {:else if prsError}
           <p class="error">{prsError}</p>
         {:else if prs.length === 0}
-          <p class="hint">No open pull requests.</p>
+          <p class="hint">No pull requests.</p>
         {:else}
-          <label class="sort hint">
-            Sort by
-            <select bind:value={sortKey}>
-              {#each Object.entries(SORTS) as [key, name] (key)}
-                <option value={key}>{name}</option>
-              {/each}
-            </select>
-          </label>
-          {#each sortedPrs as pr (pr.number)}
+          <div class="sort hint">
+            <label>
+              Sort by
+              <select bind:value={sortKey}>
+                {#each Object.entries(SORTS) as [key, name] (key)}
+                  <option value={key}>{name}</option>
+                {/each}
+              </select>
+            </label>
+            {#if pastCount > 0}
+              <label class="past">
+                <input type="checkbox" bind:checked={showPast} />
+                Show merged and closed ({pastCount})
+              </label>
+            {/if}
+          </div>
+          {#if visiblePrs.length === 0}
+            <p class="hint">No open pull requests.</p>
+          {/if}
+          {#each visiblePrs as pr (pr.number)}
             <article>
               <div class="pr-title">
                 <span class="hint number">#{pr.number}</span>
                 <strong>{pr.title}</strong>
-                {#if pr.is_draft}<span class="tag">Draft</span>{/if}
+                {#if pr.state === "open" && pr.is_draft}<span class="tag">Draft</span>{/if}
+                {#if pr.state === "merged"}<span class="tag merged">Merged</span>{/if}
+                {#if pr.state === "closed"}<span class="tag">Closed</span>{/if}
               </div>
               <div class="branches">
                 <code>{pr.from_fork && pr.head_owner ? `${pr.head_owner}:` : ""}{pr.head_branch}</code>
@@ -313,7 +345,14 @@
                 <code>{pr.base_branch}</code>
               </div>
               <div class="hint small">
-                By {pr.author} · Created {timeAgo(pr.created_at)} · Updated {timeAgo(pr.updated_at)}
+                By {pr.author} · Created {timeAgo(pr.created_at)} ·
+                {#if pr.state === "merged" && pr.merged_at}
+                  Merged {timeAgo(pr.merged_at)}
+                {:else if pr.state === "closed" && pr.closed_at}
+                  Closed {timeAgo(pr.closed_at)}
+                {:else}
+                  Updated {timeAgo(pr.updated_at)}
+                {/if}
                 <button class="link" onclick={() => openUrl(pr.url)}>View on GitHub</button>
               </div>
               {#if pr.from_fork || pr.author !== login}
@@ -324,19 +363,23 @@
                   Building it runs their code on your computer.
                 </p>
               {/if}
-              <WorkspaceActions repo={selected.full_name} number={pr.number} latestSha={pr.head_sha} />
+              <WorkspaceActions
+                repo={selected.full_name}
+                number={pr.number}
+                latestSha={pr.head_sha}
+                finished={pr.state === "open" ? null : pr.state}
+              />
               {#if workspaces.get(selected.full_name, pr.number)}
                 <RecipePanel repo={selected.full_name} number={pr.number} />
                 <GithubBuilds repo={selected.full_name} number={pr.number} />
               {/if}
-              <MergePanel
-                repo={selected.full_name}
-                number={pr.number}
-                onMerged={() => {
-                  if (selected) selectRepo(selected);
-                  loadRepos();
-                }}
-              />
+              {#if pr.state === "open"}
+                <MergePanel
+                  repo={selected.full_name}
+                  number={pr.number}
+                  onMerged={() => loadRepos()}
+                />
+              {/if}
             </article>
           {/each}
         {/if}
@@ -374,10 +417,23 @@
     flex: 1;
   }
   .repos,
-  .sort {
+  .sort label {
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .sort .past {
+    gap: 5px;
+  }
+  .tag.merged {
+    color: var(--good);
+    border-color: var(--good);
+  }
+  .sort {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 18px;
     margin: 6px 0 2px;
   }
   .sort select {
