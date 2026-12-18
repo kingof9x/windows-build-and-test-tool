@@ -35,6 +35,8 @@ export type Failure = {
   command: string;
   folder: string;
   exit_code: number | null;
+  /** Lines from where it first reported a problem, when that is above the last lines. */
+  first_error?: string[];
   last_lines: string[];
 };
 export type BuildResult = {

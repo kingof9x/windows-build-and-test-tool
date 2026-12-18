@@ -76,6 +76,11 @@ pub struct Tool {
     /// e.g. "Open Android Studio once and finish its setup wizard".
     #[serde(default)]
     pub setup_hint: Option<String>,
+    /// Settings (environment variables) this recipe's commands need to find the tool, e.g.
+    /// ANDROID_HOME. Values may refer to others as %NAME%. One the user has already set on
+    /// the computer is never replaced.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Commands to run once after installing.
     #[serde(default)]
     pub after_install: Vec<String>,
@@ -126,6 +131,24 @@ pub struct Target {
 }
 
 // ---------- checking a recipe makes sense ----------
+
+/// Settings a recipe may not touch: Windows and every program rely on them.
+const RESERVED_SETTINGS: [&str; 14] = [
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+];
 
 fn is_slug(text: &str) -> bool {
     !text.is_empty()
@@ -240,6 +263,29 @@ pub fn validate(recipe: &Recipe) -> Result<(), String> {
             return Err(format!(
                 "{what}: installer options can't contain quotes or line breaks."
             ));
+        }
+        for (name, value) in &tool.env {
+            let plain_name = !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !plain_name {
+                return Err(format!(
+                    "{what}: the setting name \"{name}\" must be letters, numbers and underscores."
+                ));
+            }
+            if RESERVED_SETTINGS.contains(&name.to_uppercase().as_str()) {
+                return Err(format!(
+                    "{what}: the setting \"{name}\" belongs to Windows and can't be changed by a recipe."
+                ));
+            }
+            if value.trim().is_empty()
+                || value.chars().count() > 500
+                || value.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "{what}: the setting \"{name}\" needs a value on one line."
+                ));
+            }
         }
         for leftover in &tool.leftovers {
             let inside_home = leftover.strip_prefix("~/").is_some_and(is_safe_relative);
@@ -589,6 +635,30 @@ pub(crate) mod tests {
         let recipe: Recipe = serde_json::from_value(value).unwrap();
         assert_eq!(recipe.targets[0].url, None);
         assert_eq!(validate(&recipe), Ok(()));
+    }
+
+    #[test]
+    fn tool_settings_are_checked() {
+        let mut recipe = sample();
+        recipe.tools[0]
+            .env
+            .insert("ANDROID_HOME".into(), "%LOCALAPPDATA%\\Android\\Sdk".into());
+        assert_eq!(validate(&recipe), Ok(()));
+
+        recipe.tools[0].env.insert("Path".into(), "C:\\evil".into());
+        assert!(
+            validate(&recipe)
+                .unwrap_err()
+                .contains("belongs to Windows")
+        );
+        recipe.tools[0].env.remove("Path");
+
+        recipe.tools[0].env.insert("BAD NAME".into(), "x".into());
+        assert!(validate(&recipe).unwrap_err().contains("letters, numbers"));
+        recipe.tools[0].env.remove("BAD NAME");
+
+        recipe.tools[0].env.insert("EMPTY".into(), " ".into());
+        assert!(validate(&recipe).unwrap_err().contains("needs a value"));
     }
 
     pub(crate) fn sample() -> Recipe {

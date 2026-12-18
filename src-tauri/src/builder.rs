@@ -113,6 +113,79 @@ fn has_repo_files(folder: &Path, dir: &str) -> bool {
     }
 }
 
+/// Adds the settings a recipe's tools need (such as ANDROID_HOME) to the settings its
+/// commands run with. A setting already present with a value is left as it is, so what the
+/// user set on the computer wins. `%NAME%` in a value is replaced with that setting's value.
+pub fn apply_tool_env<'a>(env: &mut Env, tools: impl IntoIterator<Item = &'a Tool>) {
+    for tool in tools {
+        for (name, value) in &tool.env {
+            let existing = env
+                .iter()
+                .position(|(key, _)| key.eq_ignore_ascii_case(name));
+            if existing.is_some_and(|at| !env[at].1.trim().is_empty()) {
+                continue;
+            }
+            let value = expand_settings(value, env);
+            match existing {
+                Some(at) => env[at].1 = value,
+                None => env.push((name.clone(), value)),
+            }
+        }
+    }
+}
+
+/// Replaces each `%NAME%` with that setting's value. Unknown names are left as written.
+fn expand_settings(value: &str, env: &Env) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let found = after.find('%').and_then(|end| {
+            let name = &after[..end];
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, v)| (v, end))
+        });
+        match found {
+            Some((v, end)) => {
+                out.push_str(v);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// How many lines are kept from the place a command first reported a problem.
+pub const FIRST_ERROR_LINES: usize = 15;
+
+/// Whether a line of output looks like the start of an error report. Tools print the real
+/// cause here, often far above the last lines of their output.
+pub fn looks_like_an_error(line: &str) -> bool {
+    let line = line.trim_start().to_lowercase();
+    const STARTS: [&str; 9] = [
+        "error:",
+        "error[",
+        "error ",
+        "fatal:",
+        "failure:",
+        "* what went wrong",
+        "npm err",
+        "npm error",
+        "exception",
+    ];
+    STARTS.iter().any(|start| line.starts_with(start))
+        || line.contains("panicked at")
+        || line.contains(": error:")
+        || line.contains("): error ")
+}
+
 /// What to tell the user when a tool was installed (or already was) but still doesn't pass
 /// its check. `already_there` is true when winget said the package was installed before.
 fn not_ready_message(tool: &Tool, installed_now: bool, already_there: bool) -> String {
@@ -287,6 +360,9 @@ pub struct Failure {
     pub folder: String,
     /// The number the command ended with. None when it could not be started at all.
     pub exit_code: Option<i32>,
+    /// The lines from where it first reported a problem, when that is above `last_lines`.
+    #[serde(default)]
+    pub first_error: Vec<String>,
     /// The last lines it printed, oldest first.
     pub last_lines: Vec<String>,
 }
@@ -318,6 +394,11 @@ pub fn failure_report(
             Some(code) => format!("Exit code: {code}"),
             None => "Exit code: none (the command could not be started)".to_string(),
         });
+        if !failure.first_error.is_empty() {
+            out.push(String::new());
+            out.push("Where it first went wrong:".to_string());
+            out.extend(failure.first_error.iter().cloned());
+        }
         out.push(String::new());
         out.push(format!(
             "Last {} lines of output:",
@@ -430,11 +511,32 @@ pub fn log_lines(plan: &Plan, event: &BuildEvent) -> Vec<String> {
     }
 }
 
+/// Tracks where a command's output first reported a problem.
+#[derive(Default)]
+struct FirstError {
+    /// Lines printed so far.
+    count: usize,
+    /// The number of the line where the first problem was reported.
+    error_at: Option<usize>,
+    error: Vec<String>,
+}
+
+impl FirstError {
+    /// The first-error lines, unless the kept last lines already show them.
+    fn above_the_tail(&self) -> Vec<String> {
+        match self.error_at {
+            Some(at) if at + FAILURE_LINES <= self.count => self.error.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Runs every step of the plan and reports how each chosen part did.
 pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) -> BuildResult {
     let recipe = job.recipe;
     let tool_by_id = |id: &str| recipe.tools.iter().find(|t| t.id == id);
     let mut env = machine.fresh_env();
+    apply_tool_env(&mut env, &recipe.tools);
 
     // Tools that can't be used, with the reason. Starts with the ones needing a manual install.
     let mut unusable: BTreeMap<String, String> = job
@@ -500,12 +602,22 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
 
         emit(BuildEvent::StepStarted { index });
         let tail: RefCell<VecDeque<String>> = RefCell::new(VecDeque::new());
+        let seen = RefCell::new(FirstError::default());
         let mut log = |line: &str| {
             let mut tail = tail.borrow_mut();
             if tail.len() == FAILURE_LINES {
                 tail.pop_front();
             }
             tail.push_back(line.to_string());
+            // Remember where the command first reported a problem, and a few lines after.
+            let mut seen = seen.borrow_mut();
+            seen.count += 1;
+            if seen.error_at.is_none() && looks_like_an_error(line) {
+                seen.error_at = Some(seen.count);
+            }
+            if seen.error_at.is_some() && seen.error.len() < FIRST_ERROR_LINES {
+                seen.error.push(line.to_string());
+            }
             emit(BuildEvent::Log {
                 index,
                 line: line.to_string(),
@@ -545,6 +657,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 None
             },
             // The first line is the command itself, which has its own field.
+            first_error: seen.borrow().above_the_tail(),
             last_lines: tail.borrow().iter().skip(1).cloned().collect(),
         });
 
@@ -557,6 +670,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                     .expect("install step has a tool");
                 // Pick up the PATH changes the installer just made, then check it really works.
                 env = machine.fresh_env();
+                apply_tool_env(&mut env, &recipe.tools);
                 let works = machine.succeeds(&tool.check, &env);
                 if ok && works {
                     let existed = leftovers_before.remove(&tool.id).unwrap_or_default();
@@ -894,6 +1008,74 @@ mod tests {
         std::fs::write(dir.0.join("cli").join("Cargo.toml"), "[package]").unwrap();
         git(&["add", "cli"]);
         assert_eq!(present_targets(&recipe, &dir.0).len(), 2);
+    }
+
+    #[test]
+    fn tool_settings_reach_the_build_without_replacing_the_users_own() {
+        let mut sdk = Tool::default();
+        sdk.env
+            .insert("ANDROID_HOME".into(), "%LOCALAPPDATA%\\Android\\Sdk".into());
+        sdk.env.insert("JAVA_HOME".into(), "C:\\recipe-java".into());
+        sdk.env.insert("ODD".into(), "100% of %NOPE% stays".into());
+        let mut env: Env = vec![
+            (
+                "LocalAppData".into(),
+                "C:\\Users\\me\\AppData\\Local".into(),
+            ),
+            ("java_home".into(), "C:\\my-own-java".into()),
+            ("ANDROID_HOME".into(), "".into()),
+        ];
+        apply_tool_env(&mut env, [&sdk]);
+        let get = |name: &str| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        // Filled in from another setting, even though it was present but empty.
+        assert_eq!(
+            get("ANDROID_HOME"),
+            Some("C:\\Users\\me\\AppData\\Local\\Android\\Sdk")
+        );
+        // The user's own value wins.
+        assert_eq!(get("JAVA_HOME"), Some("C:\\my-own-java"));
+        assert_eq!(get("ODD"), Some("100% of %NOPE% stays"));
+        assert_eq!(env.len(), 4);
+    }
+
+    #[test]
+    fn the_first_error_is_kept_when_it_is_above_the_last_lines() {
+        assert!(looks_like_an_error("* What went wrong:"));
+        assert!(looks_like_an_error("error: could not find `Cargo.toml`"));
+        assert!(looks_like_an_error(
+            "src/a.ts(3,1): error TS2304: Cannot find name"
+        ));
+        assert!(looks_like_an_error("npm error code EPERM"));
+        assert!(!looks_like_an_error("ℹ fail 0"));
+        assert!(!looks_like_an_error("test result: ok. 12 passed; 0 failed"));
+        assert!(!looks_like_an_error("> tsc --noEmit"));
+
+        let mut seen = FirstError::default();
+        let feed = |seen: &mut FirstError, line: &str| {
+            seen.count += 1;
+            if seen.error_at.is_none() && looks_like_an_error(line) {
+                seen.error_at = Some(seen.count);
+            }
+            if seen.error_at.is_some() && seen.error.len() < FIRST_ERROR_LINES {
+                seen.error.push(line.to_string());
+            }
+        };
+        feed(&mut seen, "> gradlew assembleDebug");
+        feed(&mut seen, "* What went wrong:");
+        feed(&mut seen, "SDK location not found.");
+        // Still within the last lines, so repeating it would add nothing.
+        assert!(seen.above_the_tail().is_empty());
+        for n in 0..FAILURE_LINES {
+            feed(&mut seen, &format!("boilerplate {n}"));
+        }
+        let kept = seen.above_the_tail();
+        assert_eq!(kept.len(), FIRST_ERROR_LINES);
+        assert_eq!(kept[0], "* What went wrong:");
+        assert_eq!(kept[1], "SDK location not found.");
     }
 
     #[test]

@@ -702,11 +702,20 @@ async fn target_run(
     };
     let url = target.url.clone();
     let part = target.id.clone();
+    // The settings this part's tools need (such as ANDROID_HOME), as during a build.
+    let needed_tools: Vec<recipes::Tool> = recipe
+        .tools
+        .iter()
+        .filter(|tool| target.tools.contains(&tool.id))
+        .cloned()
+        .collect();
     let address = url.as_deref().and_then(apps::local_address);
     background(move || {
         let running = app.state::<apps::RunningApps>();
         // Testing means running the same part again and again, so a copy this app started
         // earlier (from this pull request or another one) makes way for the new one.
+        let mut env = runner::fresh_env();
+        builder::apply_tool_env(&mut env, &needed_tools);
         let replaced = running.stop_copies(&repo, &part);
         if let Some((host, port)) = &address {
             if replaced > 0 {
@@ -724,12 +733,12 @@ async fn target_run(
         // its output (addresses, sign-in tokens, errors) is shown in the app instead.
         let Some((host, port)) = address else {
             running.clear_output(&key);
-            let child = runner::launch(&dir, &command, &runner::fresh_env())?;
+            let child = runner::launch(&dir, &command, &env)?;
             running.add(key.clone(), child);
             return Ok(Started { url: None });
         };
         let output = running.new_output(&key);
-        let child = runner::launch_captured(&dir, &command, &runner::fresh_env(), move |line| {
+        let child = runner::launch_captured(&dir, &command, &env, move |line| {
             output.push(line)
         })?;
         running.add(key.clone(), child);

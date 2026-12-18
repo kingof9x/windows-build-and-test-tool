@@ -81,6 +81,9 @@
         {#if !tool.winget_id && tool.manual_install}
           <div class="hint">How to install: {tool.manual_install}</div>
         {/if}
+        {#each Object.entries(tool.env ?? {}) as [name, value] (name)}
+          <div class="hint">Sets <code>{name}</code> to <code>{value}</code> for builds</div>
+        {/each}
         {#if tool.setup_hint}
           <div class="hint">One-time setup: {tool.setup_hint}</div>
         {/if}
