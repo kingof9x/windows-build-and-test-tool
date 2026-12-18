@@ -58,6 +58,11 @@ pub fn result_path(folder: &Path) -> PathBuf {
     folder.with_extension("result.json")
 }
 
+/// Where the full log of the latest build of a download is kept.
+pub fn log_path(folder: &Path) -> PathBuf {
+    folder.with_extension("log.txt")
+}
+
 fn read_note(folder: &Path) -> Option<Note> {
     serde_json::from_str(&fs::read_to_string(note_path(folder)).ok()?).ok()
 }
@@ -276,6 +281,7 @@ pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
     delete_folder(&folder)?;
     let _ = fs::remove_file(note_path(&folder));
     let _ = fs::remove_file(result_path(&folder));
+    let _ = fs::remove_file(log_path(&folder));
     // Tidy up the repo and owner folders if they're now empty (remove_dir only removes empty ones).
     if let Some(repo_folder) = folder.parent() {
         let _ = fs::remove_dir(repo_folder);

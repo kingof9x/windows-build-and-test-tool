@@ -340,7 +340,13 @@ async fn build_start(
             ledger: &ledger,
             cancel: &cancel,
         };
-        let result = builder::run_job(&job, &mut builder::RealMachine, &|event| {
+        // Everything shown in the log is also kept, and saved next to the result afterwards.
+        let saved_log: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let emit = |event: builder::BuildEvent| {
+            saved_log
+                .lock()
+                .unwrap()
+                .extend(builder::log_lines(&plan, &event));
             let _ = events.emit(
                 "build-event",
                 BuildProgress {
@@ -349,7 +355,24 @@ async fn build_start(
                     event,
                 },
             );
-        });
+        };
+        // A part that is still running keeps its files locked, which would fail the build.
+        let stopped = events
+            .state::<apps::RunningApps>()
+            .stop_pull_request(&repo, number);
+        if stopped > 0 {
+            emit(builder::BuildEvent::Log {
+                index: 0,
+                line: format!(
+                    "Stopped {stopped} running part(s) of this pull request first, so their files can be rebuilt."
+                ),
+            });
+        }
+        let result = builder::run_job(&job, &mut builder::RealMachine::default(), &emit);
+        let _ = std::fs::write(
+            workspace::log_path(&folder),
+            saved_log.lock().unwrap().join("\n"),
+        );
         if let Ok(json) = serde_json::to_string_pretty(&result) {
             let _ = std::fs::write(workspace::result_path(&folder), json);
         }
@@ -359,6 +382,68 @@ async fn build_start(
 
     *running.0.lock().unwrap() = None;
     outcome
+}
+
+/// The full log of the latest build of a pull request, if one was saved.
+#[tauri::command]
+async fn build_last_log(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+) -> Result<Option<String>, String> {
+    let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
+    background(move || Ok(std::fs::read_to_string(workspace::log_path(&folder)).ok())).await
+}
+
+/// A plain-text report of one failed part of the latest build, ready to paste elsewhere.
+#[tauri::command]
+async fn build_failure_report(
+    app: AppHandle,
+    repo: String,
+    number: u64,
+    target: String,
+) -> Result<String, String> {
+    let result = last_result(&app, &repo, number).ok_or("There is no saved build result.")?;
+    let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
+    background(move || {
+        let part = result
+            .targets
+            .iter()
+            .find(|t| t.id == target)
+            .ok_or("That part isn't in the latest build.")?;
+        // Describe this computer: Windows, and the version each tool the part needs reports.
+        let env = runner::fresh_env();
+        let first_line = |command: &str| {
+            let mut lines = Vec::new();
+            let _ = runner::run(
+                &std::env::temp_dir(),
+                command,
+                &env,
+                &runner::Cancel::default(),
+                &mut |line| lines.push(line.trim().to_string()),
+            );
+            lines.into_iter().find(|line| !line.is_empty())
+        };
+        let mut computer = Vec::new();
+        computer.extend(first_line("ver"));
+        let needed = recipe
+            .targets
+            .iter()
+            .find(|t| t.id == target)
+            .map(|t| t.tools.clone())
+            .unwrap_or_default();
+        for tool in recipe.tools.iter().filter(|t| needed.contains(&t.id)) {
+            let found = first_line(&tool.check).unwrap_or_else(|| "not found".to_string());
+            computer.push(format!("{} (`{}`): {found}", tool.name, tool.check));
+        }
+        Ok(builder::failure_report(
+            &result,
+            part,
+            &computer,
+            &workspace::log_path(&folder).to_string_lossy(),
+        ))
+    })
+    .await
 }
 
 /// Stops the running build, if there is one.
@@ -568,7 +653,7 @@ async fn cleanup_run(
             &scope,
             &choices,
             &places,
-            &mut builder::RealMachine,
+            &mut builder::RealMachine::default(),
             &cancel,
             &|line| {
                 let _ = app.emit("cleanup-log", line);
@@ -743,6 +828,8 @@ pub fn run() {
             build_start,
             build_stop,
             build_last_result,
+            build_last_log,
+            build_failure_report,
             target_run,
             target_stop,
             targets_status,

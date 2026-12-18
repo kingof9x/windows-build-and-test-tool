@@ -108,6 +108,55 @@
     if (logBox) logBox.scrollTop = logBox.scrollHeight;
   });
 
+  /** The latest build's full log, read from disk when asked for. */
+  let savedLog = $state<string | null>(null);
+  let showSavedLog = $state(false);
+  // A new build, or a different pull request, makes the loaded log out of date.
+  $effect(() => {
+    void result?.finished_at;
+    void repo;
+    void number;
+    savedLog = null;
+    showSavedLog = false;
+  });
+
+  async function loadSavedLog(): Promise<string | null> {
+    if (savedLog === null) {
+      try {
+        savedLog = await builds.lastLog(repo, number);
+      } catch (e) {
+        runError = String(e);
+      }
+    }
+    return savedLog;
+  }
+
+  async function toggleSavedLog() {
+    if (!showSavedLog && (await loadSavedLog()) === null) {
+      runError = "No log was saved for this build. Logs are kept from now on: build again to get one.";
+      return;
+    }
+    showSavedLog = !showSavedLog;
+  }
+
+  async function copySavedLog() {
+    const log = await loadSavedLog();
+    if (log === null) {
+      runError = "No log was saved for this build. Logs are kept from now on: build again to get one.";
+      return;
+    }
+    await copyText("saved-log", [log]);
+  }
+
+  async function copyReport(target: string) {
+    runError = "";
+    try {
+      await copyText(`report:${target}`, [await builds.failureReport(repo, number, target)]);
+    } catch (e) {
+      runError = String(e);
+    }
+  }
+
   /** Parts that Run it started: still running, or ended with output left to read. */
   let parts = $state<PartStatus[]>([]);
   const runningIds = $derived(parts.filter((p) => p.running).map((p) => p.id));
@@ -309,6 +358,34 @@
             {/if}
           {/if}
         </div>
+        {#if target.outcome === "failed" || target.outcome === "skipped"}
+          <div class="failure">
+            {#if target.failure}
+              <div class="facts">
+                <span class="hint">Step</span><span>{target.failure.step}</span>
+                <span class="hint">Command</span><code>{target.failure.command}</code>
+                <span class="hint">Folder</span><code>{target.failure.folder}</code>
+                <span class="hint">Exit code</span>
+                <span>
+                  {target.failure.exit_code ?? "none (the command could not be started)"}
+                </span>
+              </div>
+              {#if target.failure.last_lines.length}
+                <div class="hint">The last {target.failure.last_lines.length} lines it printed:</div>
+                <pre class="log output">{target.failure.last_lines.join("\n")}</pre>
+              {/if}
+            {/if}
+            <div class="row">
+              <button onclick={() => copyReport(target.id)}>
+                {copied === `report:${target.id}` ? "Copied" : "Copy failure report"}
+              </button>
+              <span class="hint">
+                Everything above plus this computer's versions, ready to paste to someone or an
+                agent.
+              </span>
+            </div>
+          </div>
+        {/if}
         {#if part && (runningIds.includes(target.id) || outputOf(target.id).length)}
           {@const isRunning = runningIds.includes(target.id)}
           <div class="running" class:ended={!isRunning}>
@@ -332,6 +409,17 @@
           </div>
         {/if}
       {/each}
+      <div class="row">
+        <button onclick={toggleSavedLog}>
+          {showSavedLog ? "Hide full log" : "Show full log"}
+        </button>
+        <button onclick={copySavedLog}>
+          {copied === "saved-log" ? "Copied" : "Copy full log"}
+        </button>
+      </div>
+      {#if showSavedLog && savedLog !== null}
+        <pre class="log output">{savedLog}</pre>
+      {/if}
       {#if runError}<p class="error">{runError}</p>{/if}
     </div>
   {/if}
@@ -455,6 +543,30 @@
   }
   .result.pass {
     border-left-color: var(--good);
+  }
+  .failure {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0 0 6px 12px;
+    padding-left: 10px;
+    border-left: 2px solid var(--bad);
+  }
+  .failure .facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 2px 12px;
+    align-items: baseline;
+  }
+  .failure code {
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .output {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
   }
   .running {
     display: flex;

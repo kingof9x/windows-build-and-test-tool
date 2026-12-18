@@ -27,6 +27,15 @@ export type TargetResult = {
   outcome: "passed" | "failed" | "skipped" | "stopped";
   detail: string;
   tests_ran: boolean;
+  /** The command that went wrong and what it printed, when one did. */
+  failure?: Failure | null;
+};
+export type Failure = {
+  step: string;
+  command: string;
+  folder: string;
+  exit_code: number | null;
+  last_lines: string[];
 };
 export type BuildResult = {
   repo: string;
@@ -120,6 +129,16 @@ class Builds {
     if (!this.job?.running) return;
     this.job.stopping = true;
     await invoke("build_stop");
+  }
+
+  /** The full log of the latest build, saved on disk. Null if there is none. */
+  lastLog(repo: string, number: number) {
+    return invoke<string | null>("build_last_log", { repo, number });
+  }
+
+  /** A plain-text report of one failed part, ready to paste to a person or an agent. */
+  failureReport(repo: string, number: number, target: string) {
+    return invoke<string>("build_failure_report", { repo, number, target });
   }
 
   /** Starts a part. For a website this waits until its page answers and returns the address. */

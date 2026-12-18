@@ -153,8 +153,20 @@ pub fn run(
     cancel: &Cancel,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<bool, String> {
+    run_with_code(dir, command, env, cancel, on_line).map(|(ok, _)| ok)
+}
+
+/// Like `run`, and also returns the number the command ended with (its exit code), which is
+/// often the first thing to search for when something fails.
+pub fn run_with_code(
+    dir: &Path,
+    command: &str,
+    env: &Env,
+    cancel: &Cancel,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(bool, Option<i32>), String> {
     if cancel.is_stopped() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let mut child = shell(command)
         .current_dir(dir)
@@ -183,7 +195,8 @@ pub fn run(
 
     let status = child.wait().map_err(|e| e.to_string());
     *cancel.running_pid.lock().unwrap() = None;
-    Ok(status?.success() && !cancel.is_stopped())
+    let status = status?;
+    Ok((status.success() && !cancel.is_stopped(), status.code()))
 }
 
 /// Starts a program in its own visible window and leaves it running.
@@ -300,6 +313,21 @@ mod tests {
         )
         .unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn reports_the_number_a_command_ended_with() {
+        let run = |command: &str| {
+            run_with_code(
+                &std::env::temp_dir(),
+                command,
+                &Vec::new(),
+                &Cancel::default(),
+                &mut |_| {},
+            )
+        };
+        assert_eq!(run("exit 3"), Ok((false, Some(3))));
+        assert_eq!(run("echo fine"), Ok((true, Some(0))));
     }
 
     #[test]
