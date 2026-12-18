@@ -22,6 +22,10 @@ struct Note {
     head_sha: String,
     /// Seconds since 1970.
     downloaded_at: u64,
+    /// True when this is the repo as it was right after the pull request was merged,
+    /// not the pull request's own branch.
+    #[serde(default)]
+    after_merge: bool,
 }
 
 /// One downloaded pull request, as shown in the app.
@@ -32,6 +36,7 @@ pub struct Workspace {
     pub branch: String,
     pub head_sha: String,
     pub downloaded_at: u64,
+    pub after_merge: bool,
     pub path: String,
     pub size_bytes: u64,
 }
@@ -84,6 +89,7 @@ fn to_workspace(folder: &Path, note: Note) -> Workspace {
         branch: note.branch,
         head_sha: note.head_sha,
         downloaded_at: note.downloaded_at,
+        after_merge: note.after_merge,
         path: folder.to_string_lossy().into_owned(),
         size_bytes: folder_size(folder),
     }
@@ -136,11 +142,14 @@ pub(crate) fn delete_folder(folder: &Path) -> Result<(), String> {
 }
 
 /// Downloads a pull request, or brings an existing download up to date.
+/// With `merged_at_commit` (for a merged pull request) the download is the repo as it was
+/// right after the merge; otherwise it is the pull request's own branch.
 /// `progress` receives short status messages for the screen.
 pub fn download(
     root: &Path,
     repo: &str,
     number: u64,
+    merged_at_commit: Option<&str>,
     progress: impl Fn(&str),
 ) -> Result<Workspace, String> {
     let folder = folder_for(root, repo, number)?;
@@ -154,9 +163,27 @@ pub fn download(
         ));
     }
 
+    // Switches the folder to the pull request's branch, or to the commit its merge produced.
+    let switch = |force: bool| -> Result<(), String> {
+        match merged_at_commit {
+            Some(commit) => {
+                git(&folder, &["fetch", "origin", commit])?;
+                git(&folder, &["checkout", "--force", "--detach", commit]).map(|_| ())
+            }
+            None if force => {
+                gh_in(Some(&folder), &["pr", "checkout", &number_text, "--force"]).map(|_| ())
+            }
+            None => gh_in(Some(&folder), &["pr", "checkout", &number_text]).map(|_| ()),
+        }
+    };
+
     if existing.is_some() && folder.exists() {
-        progress("Getting the latest changes…");
-        gh_in(Some(&folder), &["pr", "checkout", &number_text, "--force"])?;
+        progress(if merged_at_commit.is_some() {
+            "Getting the merged version…"
+        } else {
+            "Getting the latest changes…"
+        });
+        switch(true)?;
     } else {
         let parent = folder.parent().expect("folder is always inside the root");
         fs::create_dir_all(parent)
@@ -164,8 +191,12 @@ pub fn download(
         progress("Downloading the repo…");
         let folder_text = folder.to_string_lossy();
         let fresh = gh_in(None, &["repo", "clone", repo, &folder_text]).and_then(|_| {
-            progress("Switching to the pull request's branch…");
-            gh_in(Some(&folder), &["pr", "checkout", &number_text])
+            progress(if merged_at_commit.is_some() {
+                "Going back to how the repo was right after the merge…"
+            } else {
+                "Switching to the pull request's branch…"
+            });
+            switch(false)
         });
         if let Err(error) = fresh {
             // Don't leave a half-finished download behind.
@@ -187,6 +218,7 @@ pub fn download(
         downloaded_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        after_merge: merged_at_commit.is_some(),
     };
     write_note(&folder, &note)?;
     Ok(to_workspace(&folder, note))
@@ -258,6 +290,14 @@ pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn notes_from_before_merged_downloads_still_load() {
+        let old =
+            r#"{"repo":"me/app","number":5,"branch":"fix","head_sha":"abc","downloaded_at":1}"#;
+        let note: Note = serde_json::from_str(old).unwrap();
+        assert!(!note.after_merge);
+    }
+
     /// A fresh empty folder for one test, deleted when the test ends.
     struct TempRoot(PathBuf);
     impl TempRoot {
@@ -285,6 +325,7 @@ mod tests {
             branch: "fix".into(),
             head_sha: "abc".into(),
             downloaded_at,
+            after_merge: false,
         };
         write_note(&folder, &note).unwrap();
         folder
@@ -382,7 +423,7 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("precious.txt"), "keep me").unwrap();
 
-        assert!(download(&root.0, "me/app", 4, |_| {}).is_err());
+        assert!(download(&root.0, "me/app", 4, None, |_| {}).is_err());
         assert!(folder.join("precious.txt").exists());
     }
 
@@ -398,7 +439,7 @@ mod tests {
             .unwrap();
         let root = TempRoot::new("live");
 
-        let first = download(&root.0, &repo, number, |m| println!("  {m}")).unwrap();
+        let first = download(&root.0, &repo, number, None, |m| println!("  {m}")).unwrap();
         println!(
             "downloaded branch {} at {} ({} bytes)",
             first.branch,
@@ -408,7 +449,7 @@ mod tests {
         assert!(!first.branch.is_empty() && first.head_sha.len() == 40 && first.size_bytes > 0);
         assert!(Path::new(&first.path).join(".git").exists());
 
-        let again = download(&root.0, &repo, number, |m| println!("  {m}")).unwrap();
+        let again = download(&root.0, &repo, number, None, |m| println!("  {m}")).unwrap();
         assert_eq!(again.head_sha, first.head_sha);
         assert_eq!(list(&root.0).len(), 1);
 
@@ -421,7 +462,13 @@ mod tests {
     #[ignore]
     fn live_failed_download_leaves_nothing_behind() {
         let root = TempRoot::new("live-fail");
-        let result = download(&root.0, "kingof9x/this-repo-does-not-exist-xyz", 1, |_| {});
+        let result = download(
+            &root.0,
+            "kingof9x/this-repo-does-not-exist-xyz",
+            1,
+            None,
+            |_| {},
+        );
         assert!(result.is_err());
         assert!(list(&root.0).is_empty());
         assert!(

@@ -8,6 +8,8 @@ export type Workspace = {
   branch: string;
   head_sha: string;
   downloaded_at: number;
+  /** True when this is the repo as it was right after the merge, not the pull request's branch. */
+  after_merge?: boolean;
   path: string;
   size_bytes: number;
 };

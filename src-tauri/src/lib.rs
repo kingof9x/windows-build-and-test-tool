@@ -85,8 +85,21 @@ async fn github_list_repos() -> Result<Vec<github::Repo>, String> {
 }
 
 #[tauri::command]
-async fn github_list_pull_requests(repo: String) -> Result<Vec<github::PullRequest>, String> {
-    background(move || github::list_pull_requests(&repo)).await
+async fn github_list_pull_requests(
+    app: AppHandle,
+    repo: String,
+) -> Result<Vec<github::PullRequest>, String> {
+    let root = workspace_root(&app)?;
+    background(move || {
+        // Pull requests with files here are always listed, however long ago they were merged.
+        let downloaded: Vec<u64> = workspace::list(&root)
+            .into_iter()
+            .filter(|w| w.repo == repo)
+            .map(|w| w.number)
+            .collect();
+        github::list_pull_requests(&repo, &downloaded)
+    })
+    .await
 }
 
 #[derive(Clone, Serialize)]
@@ -117,7 +130,10 @@ async fn workspace_download(
 ) -> Result<workspace::Workspace, String> {
     let root = workspace_root(&app)?;
     background(move || {
-        workspace::download(&root, &repo, number, |message| {
+        // A merged pull request is downloaded as the repo was right after the merge.
+        let pr = github::pull_request(&repo, number)?;
+        let commit = github::commit_to_download(&pr);
+        workspace::download(&root, &repo, number, commit, |message| {
             let _ = app.emit(
                 "download-progress",
                 DownloadProgress {
