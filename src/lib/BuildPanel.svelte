@@ -278,6 +278,13 @@
               </span>
               <button onclick={() => stop(target.id)}>Stop</button>
             {:else if runningIds.includes(target.id)}
+              <button
+                onclick={() => run(target.id)}
+                disabled={starting !== null}
+                title="Stops the copy that is running and starts this one fresh"
+              >
+                Run it again
+              </button>
               <button onclick={() => stop(target.id)}>Stop</button>
             {:else}
               <button onclick={() => run(target.id)} disabled={starting !== null}>Run it</button>

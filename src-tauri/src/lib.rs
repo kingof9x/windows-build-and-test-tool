@@ -600,19 +600,24 @@ async fn target_run(
         folder.join(&target.working_dir)
     };
     let url = target.url.clone();
+    let part = target.id.clone();
     let address = url.as_deref().and_then(apps::local_address);
     background(move || {
         let running = app.state::<apps::RunningApps>();
-        if running.is_running(&key) {
-            return Err("This is already running. Stop it first.".to_string());
-        }
-        if let Some((host, port)) = &address
-            && apps::is_listening(host, *port)
-        {
-            return Err(format!(
-                "Something is already running at {}. Stop it first: it may be another pull request's copy, or a command window left open from earlier.",
-                url.as_deref().unwrap_or_default()
-            ));
+        // Testing means running the same part again and again, so a copy this app started
+        // earlier (from this pull request or another one) makes way for the new one.
+        let replaced = running.stop_copies(&repo, &part);
+        if let Some((host, port)) = &address {
+            if replaced > 0 {
+                apps::wait_until_free(host, *port, std::time::Duration::from_secs(5));
+            }
+            // Anything still answering was not started by this app, so it is left alone.
+            if apps::is_listening(host, *port) {
+                return Err(format!(
+                    "Something this app didn't start is already running at {}. Close it first: it may be a command window left open from earlier.",
+                    url.as_deref().unwrap_or_default()
+                ));
+            }
         }
         // A website has nothing to see in a window of its own, so it runs without one and
         // its output (addresses, sign-in tokens, errors) is shown in the app instead.

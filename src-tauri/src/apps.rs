@@ -41,7 +41,28 @@ pub fn key(repo: &str, number: u64, target: &str) -> String {
     format!("{repo}#{number}#{target}")
 }
 
+/// Whether a running program is a copy of this part of this repo, from any pull request.
+/// Copies of one part all want the same address, so only one can run at a time.
+fn is_copy_of(key: &str, repo: &str, target: &str) -> bool {
+    let mut pieces = key.split('#');
+    pieces.next() == Some(repo) && pieces.next().is_some() && pieces.next() == Some(target)
+}
+
 impl RunningApps {
+    /// Stops every running copy of this part of this repo, whichever pull request it came
+    /// from, so a new copy can take its place. Returns how many were stopped.
+    pub fn stop_copies(&self, repo: &str, target: &str) -> usize {
+        let keys: Vec<String> = self
+            .apps
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| is_copy_of(key, repo, target))
+            .cloned()
+            .collect();
+        keys.iter().filter(|key| self.stop(key)).count()
+    }
+
     pub fn add(&self, key: String, child: Child) {
         self.apps.lock().unwrap().insert(key, child);
     }
@@ -128,6 +149,14 @@ pub fn is_listening(host: &str, port: u16) -> bool {
         .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok())
 }
 
+/// Waits until nothing answers at the address any more, or time runs out.
+pub fn wait_until_free(host: &str, port: u16, timeout: Duration) {
+    let started = Instant::now();
+    while is_listening(host, port) && started.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Waited {
     Ready,
@@ -162,6 +191,53 @@ pub fn wait_until_listening(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn picks_the_copies_a_new_run_replaces() {
+        // The same part of the same repo, from this pull request or another one.
+        assert!(is_copy_of(&key("me/app", 5, "server"), "me/app", "server"));
+        assert!(is_copy_of(&key("me/app", 6, "server"), "me/app", "server"));
+        // Never another part, or another repo.
+        assert!(!is_copy_of(&key("me/app", 5, "web"), "me/app", "server"));
+        assert!(!is_copy_of(
+            &key("me/other", 5, "server"),
+            "me/app",
+            "server"
+        ));
+        assert!(!is_copy_of(
+            &key("me/app-two", 5, "server"),
+            "me/app",
+            "server"
+        ));
+        assert!(!is_copy_of(
+            &key("me/app", 5, "server-two"),
+            "me/app",
+            "server"
+        ));
+    }
+
+    #[test]
+    fn stopping_copies_ends_them_and_leaves_others_running() {
+        let apps = RunningApps::default();
+        let start = || {
+            crate::runner::launch_captured(
+                &std::env::temp_dir(),
+                "ping -n 30 127.0.0.1",
+                &Vec::new(),
+                |_| {},
+            )
+            .unwrap()
+        };
+        apps.add(key("me/app", 5, "server"), start());
+        apps.add(key("me/app", 6, "server"), start());
+        apps.add(key("me/app", 5, "web"), start());
+
+        assert_eq!(apps.stop_copies("me/app", "server"), 2);
+        assert!(!apps.is_running(&key("me/app", 5, "server")));
+        assert!(!apps.is_running(&key("me/app", 6, "server")));
+        assert!(apps.is_running(&key("me/app", 5, "web")));
+        apps.stop_all();
+    }
 
     #[test]
     fn keeps_only_the_newest_output() {
