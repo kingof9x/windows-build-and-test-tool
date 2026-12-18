@@ -12,6 +12,13 @@ export type Step = {
   target: string | null;
   dir: string;
 };
+export type PartStatus = {
+  id: string;
+  running: boolean;
+  /** What it has printed, for parts that run without a window of their own. */
+  output: string[];
+};
+
 export type Plan = { tools: ToolPlan[]; steps: Step[] };
 
 export type TargetResult = {
@@ -124,9 +131,9 @@ class Builds {
     return invoke("target_stop", { repo, number, target });
   }
 
-  /** Ids of the parts that Run it started and that are still running. */
-  runningTargets(repo: string, number: number) {
-    return invoke<string[]>("targets_running", { repo, number });
+  /** The parts that Run it started: whether each still runs, and what it has printed. */
+  partStatus(repo: string, number: number) {
+    return invoke<PartStatus[]>("targets_status", { repo, number });
   }
 
   /** Call once at startup. Returns a function that stops listening. */

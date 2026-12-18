@@ -1,16 +1,41 @@
 //! Parts that were started with "Run it" and are still running, and waiting for a part
 //! that is a website to be ready before its page is opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The programs started with "Run it", by pull request and part.
+/// How many lines of a program's output are kept.
+const OUTPUT_LINES: usize = 500;
+
+/// The newest lines a program has printed.
+#[derive(Clone, Default)]
+pub struct Output(Arc<Mutex<VecDeque<String>>>);
+
+impl Output {
+    pub fn push(&self, line: &str) {
+        let mut lines = self.0.lock().unwrap();
+        if lines.len() == OUTPUT_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line.to_string());
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+/// The programs started with "Run it", by pull request and part, and what they printed.
 #[derive(Default)]
-pub struct RunningApps(Mutex<HashMap<String, Child>>);
+pub struct RunningApps {
+    apps: Mutex<HashMap<String, Child>>,
+    /// Kept after a program ends, so the reason it stopped can still be read.
+    outputs: Mutex<HashMap<String, Output>>,
+}
 
 pub fn key(repo: &str, number: u64, target: &str) -> String {
     format!("{repo}#{number}#{target}")
@@ -18,12 +43,45 @@ pub fn key(repo: &str, number: u64, target: &str) -> String {
 
 impl RunningApps {
     pub fn add(&self, key: String, child: Child) {
-        self.0.lock().unwrap().insert(key, child);
+        self.apps.lock().unwrap().insert(key, child);
+    }
+
+    /// Starts a fresh, empty record of what this part prints.
+    pub fn new_output(&self, key: &str) -> Output {
+        let output = Output::default();
+        self.outputs
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), output.clone());
+        output
+    }
+
+    /// Forgets what this part printed, for parts that show their output in their own window.
+    pub fn clear_output(&self, key: &str) {
+        self.outputs.lock().unwrap().remove(key);
+    }
+
+    pub fn output(&self, key: &str) -> Vec<String> {
+        self.outputs
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(Output::lines)
+            .unwrap_or_default()
+    }
+
+    /// Stops every program. Windowless ones would otherwise keep running unseen.
+    pub fn stop_all(&self) {
+        let apps: Vec<Child> = self.apps.lock().unwrap().drain().map(|(_, c)| c).collect();
+        for mut child in apps {
+            crate::runner::kill_tree(child.id());
+            let _ = child.wait();
+        }
     }
 
     /// Whether the program is still running. Forgets it if it has ended.
     pub fn is_running(&self, key: &str) -> bool {
-        let mut apps = self.0.lock().unwrap();
+        let mut apps = self.apps.lock().unwrap();
         let alive = match apps.get_mut(key) {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => return false,
@@ -36,7 +94,7 @@ impl RunningApps {
 
     /// Stops the program and everything it started. Returns false if it wasn't running.
     pub fn stop(&self, key: &str) -> bool {
-        let Some(mut child) = self.0.lock().unwrap().remove(key) else {
+        let Some(mut child) = self.apps.lock().unwrap().remove(key) else {
             return false;
         };
         crate::runner::kill_tree(child.id());
@@ -104,6 +162,24 @@ pub fn wait_until_listening(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn keeps_only_the_newest_output() {
+        let apps = RunningApps::default();
+        let output = apps.new_output("a#1#server");
+        for n in 0..OUTPUT_LINES + 3 {
+            output.push(&format!("line {n}"));
+        }
+        let lines = apps.output("a#1#server");
+        assert_eq!(lines.len(), OUTPUT_LINES);
+        assert_eq!(lines[0], "line 3");
+        assert_eq!(lines.last().unwrap(), &format!("line {}", OUTPUT_LINES + 2));
+
+        // Running it again starts from empty.
+        apps.new_output("a#1#server");
+        assert!(apps.output("a#1#server").is_empty());
+        assert!(apps.output("a#1#other").is_empty());
+    }
 
     #[test]
     fn reads_addresses_on_this_computer() {
