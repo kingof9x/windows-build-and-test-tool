@@ -481,6 +481,7 @@
                 <MergePanel
                   repo={selected.full_name}
                   number={pr.number}
+                  onChanged={() => reloadRepo(selected?.full_name ?? "")}
                   onMerged={() => {
                     const name = selected?.full_name ?? "";
                     reloadRepo(name);

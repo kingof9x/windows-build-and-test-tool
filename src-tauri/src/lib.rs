@@ -760,6 +760,18 @@ async fn merge_pr(
     .await
 }
 
+/// Turns a draft pull request into a normal one ("ready for review").
+#[tauri::command]
+async fn pr_mark_ready(repo: String, number: u64) -> Result<(), String> {
+    background(move || {
+        activity::outcome(
+            &format!("Mark {repo} #{number} ready for review"),
+            merge::mark_ready(&repo, number),
+        )
+    })
+    .await
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1152,6 +1164,7 @@ pub fn run() {
             cleanup_run,
             merge_info,
             merge_pr,
+            pr_mark_ready,
             storage_scan,
             storage_artifacts,
             storage_delete,
