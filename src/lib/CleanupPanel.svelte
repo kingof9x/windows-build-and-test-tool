@@ -7,8 +7,12 @@
   const removable = $derived(s?.preview?.tools.filter((t) => t.remove) ?? []);
   const kept = $derived(s?.preview?.tools.filter((t) => !t.remove) ?? []);
   const nothing = $derived(
-    !!s?.preview && s.preview.downloads.length === 0 && removable.length === 0,
+    !!s?.preview &&
+      s.preview.downloads.length === 0 &&
+      removable.length === 0 &&
+      !s.preview.shared_bytes,
   );
+  const toolsOnly = $derived(!!s && "repo" in s.scope && !!s.scope.toolsOnly);
 </script>
 
 {#if s}
@@ -27,7 +31,7 @@
         {#if s.report.lines.length === 0}<li>There was nothing to remove.</li>{/if}
       </ul>
     {:else}
-      {#if s.preview.downloads.length || removable.length}
+      {#if s.preview.downloads.length || removable.length || s.preview.shared_bytes}
         <strong>Will be removed</strong>
         <ul>
           {#each s.preview.downloads as d}
@@ -36,6 +40,12 @@
               <span class="hint">({formatSize(d.size_bytes)})</span>
             </li>
           {/each}
+          {#if s.preview.shared_bytes}
+            <li>
+              History and build output its pull requests share
+              <span class="hint">({formatSize(s.preview.shared_bytes)})</span>
+            </li>
+          {/if}
           {#each removable as tool (tool.winget_id)}
             <li>
               <label>
@@ -73,7 +83,10 @@
       {#if nothing && !kept.length}
         <p class="hint">Nothing to remove.</p>
       {/if}
-      <p class="hint">Tools you already had before using this app are never removed.</p>
+      <p class="hint">
+        Tools you already had before using this app are never removed.
+        {#if toolsOnly}Downloads and shared files of this repo are kept.{/if}
+      </p>
     {/if}
 
     {#if s.log.length && (s.running || s.report)}
@@ -87,7 +100,7 @@
         <button onclick={() => cleanup.close()}>Close</button>
       {:else}
         <button class="danger" disabled={nothing} onclick={() => cleanup.run()}>
-          Clean up now
+          {toolsOnly ? "Remove ticked tools now" : "Clean up now"}
         </button>
         <button onclick={() => cleanup.close()}>Cancel</button>
       {/if}

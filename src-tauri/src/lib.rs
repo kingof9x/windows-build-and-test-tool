@@ -1,3 +1,4 @@
+mod activity;
 mod apps;
 mod builder;
 mod claude;
@@ -130,19 +131,37 @@ async fn workspace_download(
 ) -> Result<workspace::Workspace, String> {
     let root = workspace_root(&app)?;
     background(move || {
-        // A merged pull request is downloaded as the repo was right after the merge.
-        let pr = github::pull_request(&repo, number)?;
-        let commit = github::commit_to_download(&pr);
-        workspace::download(&root, &repo, number, commit, |message| {
-            let _ = app.emit(
-                "download-progress",
-                DownloadProgress {
-                    repo: &repo,
-                    number,
-                    message,
+        let what = format!("Download {repo} #{number}");
+        activity::note(format!("{what}: started"));
+        let done = (|| {
+            // A merged pull request is downloaded as the repo was right after the merge.
+            let pr = github::pull_request(&repo, number)?;
+            let commit = github::commit_to_download(&pr);
+            workspace::download(&root, &repo, number, commit, |message| {
+                activity::note(format!("{what}: {message}"));
+                let _ = app.emit(
+                    "download-progress",
+                    DownloadProgress {
+                        repo: &repo,
+                        number,
+                        message,
+                    },
+                );
+            })
+        })();
+        if let Ok(ws) = &done {
+            activity::note(format!(
+                "{what}: now at commit {} on {}{}",
+                ws.head_sha,
+                if ws.branch.is_empty() {
+                    "(no branch)"
+                } else {
+                    &ws.branch
                 },
-            );
-        })
+                if ws.after_merge { ", as merged" } else { "" }
+            ));
+        }
+        activity::outcome(&what, done)
     })
     .await
 }
@@ -150,7 +169,58 @@ async fn workspace_download(
 #[tauri::command]
 async fn workspace_remove(app: AppHandle, repo: String, number: u64) -> Result<(), String> {
     let root = workspace_root(&app)?;
-    background(move || workspace::remove(&root, &repo, number)).await
+    background(move || {
+        activity::outcome(
+            &format!("Remove the download of {repo} #{number}"),
+            workspace::remove(&root, &repo, number),
+        )
+    })
+    .await
+}
+
+/// The history and build output each repo's pull requests share on this computer.
+#[tauri::command]
+async fn shared_usage(app: AppHandle) -> Result<Vec<workspace::SharedUsage>, String> {
+    let root = workspace_root(&app)?;
+    background(move || Ok(workspace::shared_usage(&root))).await
+}
+
+/// Removes a repo's shared build output, and its shared history when no download uses it.
+/// Returns a sentence saying what was removed.
+#[tauri::command]
+async fn shared_remove(
+    app: AppHandle,
+    running: State<'_, RunningBuild>,
+    repo: String,
+) -> Result<String, String> {
+    if running.0.lock().unwrap().is_some() {
+        return Err("A build or cleanup is running. Wait for it to finish first.".into());
+    }
+    let root = workspace_root(&app)?;
+    background(move || {
+        let said = activity::outcome(
+            &format!("Remove the shared files of {repo}"),
+            workspace::remove_shared(&root, &repo),
+        )?;
+        activity::note(format!("{repo}: {said}"));
+        Ok(said)
+    })
+    .await
+}
+
+/// Everything the app did in the last few days, as text.
+#[tauri::command]
+async fn activity_log() -> Result<String, String> {
+    background(|| Ok(activity::read_all())).await
+}
+
+/// Opens the folder that holds the activity log files.
+#[tauri::command]
+async fn activity_open_folder(app: AppHandle) -> Result<(), String> {
+    let folder = activity::folder().ok_or("The activity log isn't available.")?;
+    app.opener()
+        .open_path(folder.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 /// Opens a downloaded pull request's folder in the file manager.
@@ -190,16 +260,24 @@ async fn recipe_analyze(
     let store = recipe_store(&app)?;
     let folder = workspace::folder_of(&workspace_root(&app)?, &repo, number)?;
     background(move || {
-        let first = claude::analyze(&folder, &repo, None)?;
-        let problem = match store.save_from_claude(first, &repo) {
-            Ok(saved) => return Ok(saved),
-            Err(problem) => problem,
-        };
-        // Tell Claude what was wrong and let it try once more.
-        let second = claude::analyze(&folder, &repo, Some(&problem))?;
-        store.save_from_claude(second, &repo).map_err(|problem| {
-            format!("Claude wrote a recipe twice, but both were rejected: {problem}")
-        })
+        let what = format!("Ask Claude for a recipe for {repo} #{number}");
+        activity::note(format!("{what}: started"));
+        let done = (|| {
+            let first = claude::analyze(&folder, &repo, None)?;
+            let problem = match store.save_from_claude(first, &repo) {
+                Ok(saved) => return Ok(saved),
+                Err(problem) => problem,
+            };
+            // Tell Claude what was wrong and let it try once more.
+            activity::note(format!(
+                "{what}: first recipe rejected, asking again\n{problem}"
+            ));
+            let second = claude::analyze(&folder, &repo, Some(&problem))?;
+            store.save_from_claude(second, &repo).map_err(|problem| {
+                format!("Claude wrote a recipe twice, but both were rejected: {problem}")
+            })
+        })();
+        activity::outcome(&what, done)
     })
     .await
 }
@@ -212,7 +290,10 @@ async fn recipe_save(app: AppHandle, json: String) -> Result<recipes::Recipe, St
         let mut recipe: recipes::Recipe =
             serde_json::from_str(&json).map_err(|e| format!("That isn't a valid recipe: {e}"))?;
         recipe.source = "edited".into();
-        store.save(recipe)
+        activity::outcome(
+            &format!("Save the edited recipe \"{}\"", recipe.id),
+            store.save(recipe),
+        )
     })
     .await
 }
@@ -220,7 +301,8 @@ async fn recipe_save(app: AppHandle, json: String) -> Result<recipes::Recipe, St
 #[tauri::command]
 async fn recipe_delete(app: AppHandle, id: String) -> Result<(), String> {
     let store = recipe_store(&app)?;
-    background(move || store.delete(&id)).await
+    background(move || activity::outcome(&format!("Delete the recipe \"{id}\""), store.delete(&id)))
+        .await
 }
 
 /// The recipe for a downloaded pull request, or a plain message if there isn't one.
@@ -274,7 +356,8 @@ async fn build_plan(
 ) -> Result<builder::Plan, String> {
     let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
     let targets = only_present(&recipe, &folder, targets)?;
-    background(move || builder::plan_for(&recipe, &targets)).await
+    let ledger = ledger::Ledger::new(&app_data(&app)?);
+    background(move || builder::plan_for(&recipe, &targets, &ledger)).await
 }
 
 #[derive(Clone, Serialize)]
@@ -300,10 +383,14 @@ async fn build_start(
     repo: String,
     number: u64,
     targets: Vec<String>,
+    clean: Option<bool>,
 ) -> Result<builder::BuildResult, String> {
+    let clean = clean.unwrap_or(false);
     let (recipe, folder) = recipe_and_folder(&app, &repo, number)?;
     let targets = only_present(&recipe, &folder, targets)?;
-    let head_sha = workspace::head_sha_of(&workspace_root(&app)?, &repo, number)?;
+    let root = workspace_root(&app)?;
+    let head_sha = workspace::head_sha_of(&root, &repo, number)?;
+    let shared_build = workspace::shared_build_of(&root, &repo, number);
     let ledger = ledger::Ledger::new(&app_data(&app)?);
     let home = home(&app)?;
 
@@ -320,7 +407,15 @@ async fn build_start(
 
     let events = app.clone();
     let outcome = background(move || {
-        let plan = builder::plan_for(&recipe, &targets)?;
+        let what = format!("Build {repo} #{number}");
+        activity::note(format!(
+            "{what}: started at commit {head_sha}, parts: {}{}\nrecipe: {}\nfolder: {}",
+            targets.join(", "),
+            if clean { " (clean build)" } else { "" },
+            recipe.id,
+            folder.display()
+        ));
+        let plan = builder::plan_for(&recipe, &targets, &ledger)?;
         let _ = events.emit(
             "build-started",
             BuildStarted {
@@ -339,6 +434,7 @@ async fn build_start(
             plan: &plan,
             ledger: &ledger,
             cancel: &cancel,
+            shared_build: shared_build.as_deref(),
         };
         // Everything shown in the log is also kept, and saved next to the result afterwards.
         let saved_log: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -347,6 +443,7 @@ async fn build_start(
                 .lock()
                 .unwrap()
                 .extend(builder::log_lines(&plan, &event));
+            note_build_event(&what, &plan, &event);
             let _ = events.emit(
                 "build-event",
                 BuildProgress {
@@ -368,7 +465,63 @@ async fn build_start(
                 ),
             });
         }
+        let say = |line: String| emit(builder::BuildEvent::Log { index: 0, line });
+        // Say what was already here, so it is clear afterwards that nothing was redone.
+        for line in builder::in_place_summary(&plan) {
+            say(line);
+        }
+        if clean {
+            match workspace::clean(&folder) {
+                Ok(count) => say(format!(
+                    "Clean build: removed {count} leftover files and folders from earlier builds of this download."
+                )),
+                Err(problem) => say(format!(
+                    "Clean build: could not clear this download's leftovers: {problem}"
+                )),
+            }
+        }
+        if let Some(shared) = &shared_build {
+            if clean && shared.exists() {
+                match workspace::delete_folder(shared) {
+                    Ok(()) => say("Clean build: emptied the shared Rust build output.".into()),
+                    Err(problem) => say(format!(
+                        "Clean build: could not empty the shared Rust build output: {problem}"
+                    )),
+                }
+            }
+            say(if shared.exists() {
+                format!(
+                    "Rust build output from earlier builds of this repo is in place and will be reused ({}).",
+                    shared.display()
+                )
+            } else {
+                format!(
+                    "Rust build output will be kept for this repo's other pull requests ({}).",
+                    shared.display()
+                )
+            });
+        }
         let result = builder::run_job(&job, &mut builder::RealMachine::default(), &emit);
+        activity::note(format!(
+            "{what}: finished, {}\n{}",
+            if result.all_passed { "all parts passed" } else { "NOT all parts passed" },
+            result
+                .targets
+                .iter()
+                .map(|t| {
+                    let exit = t
+                        .failure
+                        .as_ref()
+                        .map(|f| match f.exit_code {
+                            Some(code) => format!(" (exit code {code})"),
+                            None => " (could not be started)".to_string(),
+                        })
+                        .unwrap_or_default();
+                    format!("{}: {:?}. {}{exit}", t.name, t.outcome, t.detail)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
         let _ = std::fs::write(
             workspace::log_path(&folder),
             saved_log.lock().unwrap().join("\n"),
@@ -382,6 +535,52 @@ async fn build_start(
 
     *running.0.lock().unwrap() = None;
     outcome
+}
+
+/// Writes a build's progress to the activity log: every step with its command and how it
+/// ended. What install steps print is kept too, because it explains failed installs; what
+/// builds print is not (it is in the build's own log file).
+fn note_build_event(what: &str, plan: &builder::Plan, event: &builder::BuildEvent) {
+    use builder::{BuildEvent, StepKind};
+    let step = |index: &usize| plan.steps.get(*index);
+    let label = |index: &usize| step(index).map_or("step", |s| s.label.as_str()).to_string();
+    match event {
+        BuildEvent::StepStarted { index } => {
+            if let Some(s) = step(index) {
+                activity::note(format!("{what}: {} started\n> {}", s.label, s.command));
+            }
+        }
+        BuildEvent::StepFinished { index, ok } => activity::note(format!(
+            "{what}: {} {}",
+            label(index),
+            if *ok { "finished" } else { "FAILED" }
+        )),
+        BuildEvent::StepSkipped { index, reason } => {
+            activity::note(format!("{what}: {} skipped\n{reason}", label(index)))
+        }
+        BuildEvent::Log { index, line } => {
+            let installing = step(index)
+                .is_some_and(|s| matches!(s.kind, StepKind::Install | StepKind::AfterInstall));
+            // Besides installs, only the app's own remarks are kept, not program output.
+            if !line.trim().is_empty() && (installing || in_build_preamble(line)) {
+                activity::note(format!("{what}: {line}"));
+            }
+        }
+    }
+}
+
+/// Whether a log line is one the app itself wrote about the build, not program output.
+fn in_build_preamble(line: &str) -> bool {
+    line.contains("already in place")
+        || line.contains(": missing, ")
+        || line.starts_with("Clean build:")
+        || line.starts_with("Rust build output")
+        || line.starts_with("Stopped ")
+        || line.starts_with("Warning:")
+        || line.contains("isn't ready to use")
+        || line.contains("could not be installed")
+        || line.contains("isn't detected yet")
+        || line.starts_with("winget reported a problem")
 }
 
 /// The full log of the latest build of a pull request, if one was saved.
@@ -505,7 +704,23 @@ async fn merge_pr(
         expected_sha,
         allow_unbuilt,
     };
-    background(move || merge::merge(&request, result.as_ref())).await
+    background(move || {
+        let what = format!(
+            "Merge {} #{} ({:?}, commit {}{}{})",
+            request.repo,
+            request.number,
+            request.method,
+            request.expected_sha,
+            if request.skip_ci { ", skip CI" } else { "" },
+            if request.allow_unbuilt {
+                ", merged without a passing local build"
+            } else {
+                ""
+            }
+        );
+        activity::outcome(&what, merge::merge(&request, result.as_ref()))
+    })
+    .await
 }
 
 fn now_secs() -> u64 {
@@ -549,6 +764,10 @@ async fn storage_delete(
     older_than_days: Option<u32>,
 ) -> Result<storage::DeleteReport, String> {
     background(move || {
+        activity::note(format!(
+            "Delete GitHub build files of {repo}{}: started",
+            older_than_days.map_or(String::new(), |d| format!(" older than {d} days"))
+        ));
         storage::delete(&repo, older_than_days, now_secs(), &|done, total| {
             let _ = app.emit(
                 "storage-delete-progress",
@@ -608,8 +827,9 @@ async fn cleanup_preview(
     app: AppHandle,
     repo: Option<String>,
     tool: Option<String>,
+    tools_only: Option<bool>,
 ) -> Result<cleanup::Preview, String> {
-    let scope = cleanup::Scope::from_parts(repo, tool)?;
+    let scope = cleanup::Scope::from_parts(repo, tool, tools_only.unwrap_or(false))?;
     let ledger = ledger::Ledger::new(&app_data(&app)?);
     let root = workspace_root(&app)?;
     let home = home(&app)?;
@@ -624,10 +844,11 @@ async fn cleanup_run(
     running: State<'_, RunningBuild>,
     repo: Option<String>,
     tool: Option<String>,
+    tools_only: Option<bool>,
     tools: Vec<String>,
     leftovers: Vec<String>,
 ) -> Result<cleanup::Report, String> {
-    let scope = cleanup::Scope::from_parts(repo, tool)?;
+    let scope = cleanup::Scope::from_parts(repo, tool, tools_only.unwrap_or(false))?;
     let ledger = ledger::Ledger::new(&app_data(&app)?);
     let root = workspace_root(&app)?;
     let home = home(&app)?;
@@ -648,17 +869,44 @@ async fn cleanup_run(
             root: &root,
             home: &home,
         };
+        let what = match &scope {
+            cleanup::Scope::Project(repo) => format!("Clean up {repo}"),
+            cleanup::Scope::ProjectTools(repo) => format!("Remove the dev tools of {repo}"),
+            cleanup::Scope::Tool(tool) => format!("Remove the tool {tool}"),
+        };
+        activity::note(format!(
+            "{what}: started\nticked tools: {}\nticked leftover folders: {}",
+            if tools.is_empty() {
+                "none".to_string()
+            } else {
+                tools.join(", ")
+            },
+            if leftovers.is_empty() {
+                "none".to_string()
+            } else {
+                leftovers.join(", ")
+            }
+        ));
         let choices = cleanup::Choices { tools, leftovers };
-        Ok(cleanup::run(
+        let report = cleanup::run(
             &scope,
             &choices,
             &places,
             &mut builder::RealMachine::default(),
             &cancel,
             &|line| {
+                // Everything a cleanup prints is kept: it is how an uninstall is explained.
+                if !line.trim().is_empty() {
+                    activity::note(format!("{what}: {line}"));
+                }
                 let _ = app.emit("cleanup-log", line);
             },
-        ))
+        );
+        activity::note(format!(
+            "{what}: finished{}",
+            if report.all_ok { "" } else { " WITH PROBLEMS" }
+        ));
+        Ok(report)
     })
     .await;
 
@@ -710,13 +958,21 @@ async fn target_run(
         .cloned()
         .collect();
     let address = url.as_deref().and_then(apps::local_address);
+    let shared_build = workspace::shared_build_of(&workspace_root(&app)?, &repo, number);
     background(move || {
+        let what = format!("Run {part} of {repo} #{number}");
+        activity::note(format!("{what}: started\n> {command}\nfolder: {}", dir.display()));
+        let done = (|| {
         let running = app.state::<apps::RunningApps>();
         // Testing means running the same part again and again, so a copy this app started
         // earlier (from this pull request or another one) makes way for the new one.
         let mut env = runner::fresh_env();
         builder::apply_tool_env(&mut env, &needed_tools);
+        builder::apply_shared_build(&mut env, shared_build.as_deref());
         let replaced = running.stop_copies(&repo, &part);
+        if replaced > 0 {
+            activity::note(format!("{what}: stopped {replaced} copy(ies) started earlier"));
+        }
         if let Some((host, port)) = &address {
             if replaced > 0 {
                 apps::wait_until_free(host, *port, std::time::Duration::from_secs(5));
@@ -753,6 +1009,8 @@ async fn target_run(
                 PAGE_WAIT.as_secs()
             )),
         }
+        })();
+        activity::outcome(&what, done)
     })
     .await
 }
@@ -766,6 +1024,7 @@ async fn target_stop(
     target: String,
 ) -> Result<(), String> {
     background(move || {
+        activity::note(format!("Stop {target} of {repo} #{number}"));
         app.state::<apps::RunningApps>()
             .stop(&apps::key(&repo, number, &target));
         Ok(())
@@ -826,6 +1085,10 @@ pub fn run() {
             workspace_list,
             workspace_download,
             workspace_remove,
+            shared_usage,
+            shared_remove,
+            activity_log,
+            activity_open_folder,
             workspace_open_folder,
             recipe_list,
             recipe_for_workspace,
@@ -853,10 +1116,21 @@ pub fn run() {
             github_builds,
             github_build_download,
         ])
+        .setup(|app| {
+            if let Ok(folder) = app.path().app_data_dir() {
+                activity::start(&folder);
+            }
+            activity::note(format!(
+                "App started (version {})",
+                app.package_info().version
+            ));
+            Ok(())
+        })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                activity::note("App closed");
                 app.state::<apps::RunningApps>().stop_all();
             }
         });

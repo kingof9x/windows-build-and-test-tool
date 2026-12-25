@@ -26,6 +26,8 @@
   }
 
   let selected = $state<string[]>(initialSelection());
+  /** Ticked for one build at a time: start from nothing instead of reusing earlier work. */
+  let cleanBuild = $state(false);
   /** Parts whose folder exists in this pull request. Null until checked. */
   let present = $state<string[] | null>(null);
   /** The ticked parts that can actually be built here. */
@@ -251,7 +253,11 @@
         <div>
           {#if item.state === "installed"}
             <span class="ok">✓</span> {item.tool.name}
-            <span class="hint">already installed</span>
+            <span class="hint">
+              {item.installed_by_app
+                ? `already in place · this app installed it ${timeAgo(new Date(item.installed_by_app * 1000).toISOString())}`
+                : "already in place · it was on this computer before this app"}
+            </span>
           {:else if item.state === "will_install"}
             <span class="warn">+</span> {item.tool.name}
             <span class="warn">will be installed with winget ({item.tool.winget_id})</span>
@@ -275,7 +281,10 @@
       <button
         class="primary"
         disabled={chosen.length === 0 || builds.busy || checking || !plan}
-        onclick={() => builds.start(repo, number, chosen)}
+        onclick={() => {
+          builds.start(repo, number, chosen, cleanBuild);
+          cleanBuild = false;
+        }}
       >
         {#if toInstall.length}
           Install {toInstall.length} tool{toInstall.length === 1 ? "" : "s"}, then build and test
@@ -283,6 +292,13 @@
           Build and test
         {/if}
       </button>
+      <label
+        class="clean"
+        title="Deletes what earlier builds left in this download and the Rust build output this repo's pull requests share, then builds from nothing. Slower, but proves the build doesn't depend on leftovers."
+      >
+        <input type="checkbox" bind:checked={cleanBuild} disabled={builds.busy} />
+        Clean build
+      </label>
       {#if builds.busy}
         <span class="hint">Another build is running.</span>
       {:else if checking}
@@ -456,6 +472,12 @@
     display: flex;
     gap: 8px;
     align-items: flex-start;
+  }
+  .clean {
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    color: var(--muted);
   }
   .row {
     display: flex;

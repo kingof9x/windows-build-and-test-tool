@@ -96,16 +96,23 @@ pub fn existing_leftovers(patterns: &[String], home: &Path) -> Vec<String> {
 
 // ---------- preview ----------
 
-/// What to clean up: a whole project, or one tool.
+/// What to clean up: a whole project, only the dev tools a project uses, or one tool.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scope {
     Project(String),
+    /// The tools only this project uses. Its downloads and shared files stay.
+    ProjectTools(String),
     Tool(String),
 }
 
 impl Scope {
-    pub fn from_parts(repo: Option<String>, tool: Option<String>) -> Result<Self, String> {
+    pub fn from_parts(
+        repo: Option<String>,
+        tool: Option<String>,
+        tools_only: bool,
+    ) -> Result<Self, String> {
         match (repo, tool) {
+            (Some(repo), None) if tools_only => Ok(Self::ProjectTools(repo)),
             (Some(repo), None) => Ok(Self::Project(repo)),
             (None, Some(tool)) => Ok(Self::Tool(tool)),
             _ => Err("Choose either a project or a tool to clean up.".into()),
@@ -137,6 +144,9 @@ pub struct ToolPreview {
 pub struct Preview {
     /// Downloaded pull requests that will be deleted (project cleanup only).
     pub downloads: Vec<Workspace>,
+    /// Size of the history and build output the project's pull requests share, which will
+    /// be deleted (project cleanup only).
+    pub shared_bytes: u64,
     pub tools: Vec<ToolPreview>,
 }
 
@@ -157,9 +167,16 @@ fn list_names(names: &[&String]) -> String {
 
 fn tool_preview(tool: &InstalledTool, scope: &Scope, home: &Path) -> ToolPreview {
     let (remove, reason) = match scope {
-        Scope::Project(repo) => {
+        Scope::Project(repo) | Scope::ProjectTools(repo) => {
             let others: Vec<&String> = tool.used_by.iter().filter(|r| *r != repo).collect();
-            if others.is_empty() {
+            if others.is_empty() && matches!(scope, Scope::ProjectTools(_)) {
+                (
+                    true,
+                    format!(
+                        "This app installed it and no other project uses it. The next build of {repo} will install it again."
+                    ),
+                )
+            } else if others.is_empty() {
                 (
                     true,
                     "This app installed it and no other project uses it.".to_string(),
@@ -213,6 +230,20 @@ pub fn preview(scope: &Scope, ledger: &Ledger, root: &Path, home: &Path) -> Prev
                 .into_iter()
                 .filter(|w| &w.repo == repo)
                 .collect(),
+            shared_bytes: workspace::shared_usage(root)
+                .iter()
+                .filter(|s| &s.repo == repo)
+                .map(|s| s.history_bytes + s.build_bytes)
+                .sum(),
+            tools: installed
+                .iter()
+                .filter(|t| t.used_by.contains(repo))
+                .map(|t| tool_preview(t, scope, home))
+                .collect(),
+        },
+        Scope::ProjectTools(repo) => Preview {
+            downloads: Vec::new(),
+            shared_bytes: 0,
             tools: installed
                 .iter()
                 .filter(|t| t.used_by.contains(repo))
@@ -221,6 +252,7 @@ pub fn preview(scope: &Scope, ledger: &Ledger, root: &Path, home: &Path) -> Prev
         },
         Scope::Tool(winget_id) => Preview {
             downloads: Vec::new(),
+            shared_bytes: 0,
             tools: installed
                 .iter()
                 .filter(|t| &t.winget_id == winget_id)
@@ -305,6 +337,20 @@ pub fn run(
                     format!("Could not remove the download of {label}: {problem}"),
                 );
             }
+        }
+    }
+
+    // With every download gone, nothing borrows from the shared history any more.
+    if let Scope::Project(repo) = scope
+        && downloads_gone
+        && plan.shared_bytes > 0
+    {
+        match workspace::remove_shared(places.root, repo) {
+            Ok(said) => note(true, said),
+            Err(problem) => note(
+                false,
+                format!("Could not remove the shared files: {problem}"),
+            ),
         }
     }
 
@@ -627,6 +673,62 @@ mod tests {
         );
         assert!(!gradle.exists());
         assert!(world.recorded().is_empty());
+    }
+
+    #[test]
+    fn removing_only_a_projects_tools_keeps_its_downloads_and_shared_tools() {
+        let mut world = World::new("tools-only");
+        let java = tool(
+            "java",
+            "EclipseAdoptium.Temurin.17.JDK",
+            "java -version",
+            &["~/.gradle"],
+        );
+        let rust = tool("rust", "Rustlang.Rustup", "cargo --version", &["~/.cargo"]);
+        world.ledger.record_install(&java, "me/app", &[]).unwrap();
+        world.ledger.record_install(&rust, "me/app", &[]).unwrap();
+        world.ledger.record_use(&rust, "me/other").unwrap();
+        // A download of the project, with its note, and files its pull requests share.
+        let download = world.root().join("me").join("app").join("pr-1");
+        fs::create_dir_all(&download).unwrap();
+        fs::write(
+            download.with_extension("json"),
+            r#"{"repo":"me/app","number":1,"branch":"b","head_sha":"abc","downloaded_at":1}"#,
+        )
+        .unwrap();
+        let shared = world
+            .root()
+            .join("me")
+            .join("app")
+            .join(".shared")
+            .join("cargo-target");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("x.o"), "123").unwrap();
+
+        let scope = Scope::from_parts(Some("me/app".into()), None, true).unwrap();
+        assert_eq!(scope, Scope::ProjectTools("me/app".into()));
+        let plan = world.preview(&scope);
+        assert!(plan.downloads.is_empty());
+        assert_eq!(plan.shared_bytes, 0);
+        let by_name = |name: &str| plan.tools.iter().find(|t| t.name == name).unwrap();
+        assert!(by_name("JAVA").remove);
+        assert!(by_name("JAVA").reason.contains("will install it again"));
+        assert!(!by_name("RUST").remove);
+
+        let report = world.clean(&scope);
+        assert!(report.all_ok, "{report:?}");
+        assert!(download.exists() && shared.exists());
+        // Only Java went; the project still counts as using Rust.
+        let left = world.ledger.list();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].used_by, vec!["me/app", "me/other"]);
+
+        // A full cleanup of the project takes the download and the shared files too.
+        let full = world.preview(&project("me/app"));
+        assert_eq!(full.downloads.len(), 1);
+        assert_eq!(full.shared_bytes, 3);
+        assert!(world.clean(&project("me/app")).all_ok);
+        assert!(!world.root().join("me").exists());
     }
 
     #[test]
