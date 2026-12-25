@@ -519,7 +519,10 @@
     gap: 8px;
     align-items: center;
   }
-  .row button,
+  .row button {
+    padding: 4px 10px;
+    font-size: 13px;
+  }
   .ok,
   .passed {
     color: var(--good);
