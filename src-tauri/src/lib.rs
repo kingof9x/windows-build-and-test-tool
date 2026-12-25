@@ -99,6 +99,13 @@ async fn github_list_pull_requests(
     .await
 }
 
+/// One pull request as GitHub reports it right now, to check the list isn't out of date
+/// before acting on it.
+#[tauri::command]
+async fn github_pull_request(repo: String, number: u64) -> Result<github::PullRequest, String> {
+    background(move || github::pull_request(&repo, number)).await
+}
+
 #[derive(Clone, Serialize)]
 struct PullRequestsLoaded<'a> {
     repo: &'a str,
@@ -1135,6 +1142,7 @@ pub fn run() {
             github_list_repos,
             github_list_pull_requests,
             github_load_pull_requests,
+            github_pull_request,
             workspace_root_path,
             workspace_list,
             workspace_download,

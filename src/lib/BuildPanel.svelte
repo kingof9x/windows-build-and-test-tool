@@ -5,6 +5,7 @@
   import { builds, type PartStatus, type Plan } from "./buildStore.svelte";
   import type { Recipe } from "./recipeStore.svelte";
   import { timeAgo } from "./time";
+  import { finishedWords, liveState } from "./prState";
   import { workspaces } from "./workspaces.svelte";
 
   let { repo, number, recipe }: { repo: string; number: number; recipe: Recipe } = $props();
@@ -28,6 +29,21 @@
   let selected = $state<string[]>(initialSelection());
   /** Ticked for one build at a time: start from nothing instead of reusing earlier work. */
   let cleanBuild = $state(false);
+  /** Said when the pull request being built turned out not to be open any more. */
+  let staleNotice = $state("");
+
+  /** Starts the build, and says so if the pull request has been merged or closed meanwhile. */
+  function startBuild() {
+    staleNotice = "";
+    builds.start(repo, number, chosen, cleanBuild);
+    cleanBuild = false;
+    // Asked alongside the build, not before it: building a finished pull request is allowed.
+    liveState(repo, number).then((state) => {
+      if (state && state !== "open") {
+        staleNotice = `${finishedWords(state)} The build is of the files downloaded here.`;
+      }
+    });
+  }
   /** Parts whose folder exists in this pull request. Null until checked. */
   let present = $state<string[] | null>(null);
   /** The ticked parts that can actually be built here. */
@@ -288,10 +304,7 @@
       <button
         class="primary"
         disabled={chosen.length === 0 || builds.busy || checking || !plan}
-        onclick={() => {
-          builds.start(repo, number, chosen, cleanBuild);
-          cleanBuild = false;
-        }}
+        onclick={startBuild}
       >
         {#if toInstall.length}
           Install {toInstall.length} tool{toInstall.length === 1 ? "" : "s"}, then build and test
@@ -316,6 +329,7 @@
     {/if}
   </div>
 
+  {#if staleNotice}<p class="warn">{staleNotice}</p>{/if}
   {#if job}
     {#if job.error}<p class="error">{job.error}</p>{/if}
     {#if job.steps.length}

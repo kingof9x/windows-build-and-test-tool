@@ -4,6 +4,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { timeAgo } from "./time";
+  import { STALE_EVENT } from "./prState";
   import GithubBuilds from "./GithubBuilds.svelte";
   import MergePanel from "./MergePanel.svelte";
   import RecipePanel from "./RecipePanel.svelte";
@@ -58,6 +59,23 @@
 
   let repos = $state<Repo[]>([]);
   let reposLoading = $state(false);
+  /** When the lists were last brought up to date with GitHub (0 = not yet). */
+  let lastRefreshed = $state(0);
+  /** The time, updated now and then so "Updated 5 minutes ago" keeps counting. */
+  let clock = $state(Date.now());
+  const refreshedWords = $derived(
+    lastRefreshed ? `Updated ${timeAgo(new Date(lastRefreshed).toISOString(), new Date(clock))}` : "",
+  );
+  /** A list older than this is brought up to date when the app is brought to the front. */
+  const STALE_AFTER_MS = 60_000;
+
+  /** Coming back to the app: catch up on what changed on GitHub meanwhile. */
+  function cameBack() {
+    clock = Date.now();
+    if (document.visibilityState !== "visible") return;
+    if (auth?.state !== "signed_in" || reposLoading || !lastRefreshed) return;
+    if (Date.now() - lastRefreshed > STALE_AFTER_MS) loadRepos(false);
+  }
 
   // Auto refresh: off unless ticked. Both the tick and the interval are remembered.
   const REFRESH_EVERY = { 30: "30 seconds", 60: "1 minute", 120: "2 minutes", 300: "5 minutes", 600: "10 minutes" };
@@ -224,6 +242,8 @@
               : 3;
       wanted.sort((a, b) => rank(a) - rank(b));
       await loadPullRequests(wanted);
+      lastRefreshed = Date.now();
+      clock = lastRefreshed;
     } catch (e) {
       error = String(e);
     } finally {
@@ -290,9 +310,19 @@
       "prs-loaded",
       ({ payload }) => pullRequestsLoaded(payload.repo, payload.prs, payload.error),
     );
+    // Something elsewhere in the app found a pull request that differs from the list.
+    const stale = (event: Event) => reloadRepo((event as CustomEvent<{ repo: string }>).detail.repo);
+    window.addEventListener(STALE_EVENT, stale);
+    window.addEventListener("focus", cameBack);
+    document.addEventListener("visibilitychange", cameBack);
+    const tick = setInterval(() => (clock = Date.now()), 30_000);
     return () => {
       stop.then((off) => off());
       stopPrs.then((off) => off());
+      window.removeEventListener(STALE_EVENT, stale);
+      window.removeEventListener("focus", cameBack);
+      document.removeEventListener("visibilitychange", cameBack);
+      clearInterval(tick);
     };
   });
 </script>
@@ -310,6 +340,11 @@
       </select>
     </label>
     <span class="hint">Signed in as <strong>{login}</strong></span>
+    {#if refreshedWords && !reposLoading}
+      <span class="hint" title="Pull request lists are as GitHub had them at that time">
+        {refreshedWords}
+      </span>
+    {/if}
     <button onclick={() => loadRepos()} disabled={reposLoading}>
       {#if reposLoading && loadLeft}
         Loading {loadTotal - loadLeft} of {loadTotal}…
