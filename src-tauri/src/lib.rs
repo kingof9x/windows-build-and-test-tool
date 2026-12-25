@@ -93,12 +93,47 @@ async fn github_list_pull_requests(
     let root = workspace_root(&app)?;
     background(move || {
         // Pull requests with files here are always listed, however long ago they were merged.
-        let downloaded: Vec<u64> = workspace::list(&root)
-            .into_iter()
-            .filter(|w| w.repo == repo)
-            .map(|w| w.number)
-            .collect();
+        let downloaded = workspace::downloaded_numbers(&root, &repo);
         github::list_pull_requests(&repo, &downloaded)
+    })
+    .await
+}
+
+#[derive(Clone, Serialize)]
+struct PullRequestsLoaded<'a> {
+    repo: &'a str,
+    prs: Option<Vec<github::PullRequest>>,
+    error: Option<String>,
+}
+
+/// How many repos are asked about at the same time when loading them all.
+const REPOS_AT_ONCE: usize = 6;
+
+/// Loads the pull requests of many repos, a few at a time and in the order given.
+/// Each repo's answer is sent to the window as a "prs-loaded" event as soon as it is in.
+#[tauri::command]
+async fn github_load_pull_requests(app: AppHandle, repos: Vec<String>) -> Result<(), String> {
+    let root = workspace_root(&app)?;
+    background(move || {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..REPOS_AT_ONCE.min(repos.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(repo) = repos.get(at) else { break };
+                        let downloaded = workspace::downloaded_numbers(&root, repo);
+                        let answer = github::list_pull_requests(repo, &downloaded);
+                        let (prs, error) = match answer {
+                            Ok(prs) => (Some(prs), None),
+                            Err(problem) => (None, Some(problem)),
+                        };
+                        let _ = app.emit("prs-loaded", PullRequestsLoaded { repo, prs, error });
+                    }
+                });
+            }
+        });
+        Ok(())
     })
     .await
 }
@@ -502,6 +537,8 @@ async fn build_start(
             });
         }
         let result = builder::run_job(&job, &mut builder::RealMachine::default(), &emit);
+        // The build added files to the download and to the shared build output.
+        workspace::forget_repo_sizes(&root, &repo);
         activity::note(format!(
             "{what}: finished, {}\n{}",
             if result.all_passed { "all parts passed" } else { "NOT all parts passed" },
@@ -805,8 +842,12 @@ async fn github_build_download(
     let folder = workspace::folder_of(&root, &repo, number)?;
     let head_sha = workspace::head_sha_of(&root, &repo, number)?;
     let opener = app.clone();
-    let target =
-        background(move || storage::download_build(&repo, &head_sha, artifact_id, &folder)).await?;
+    let target = background(move || {
+        let target = storage::download_build(&repo, &head_sha, artifact_id, &folder);
+        workspace::forget_sizes(&folder);
+        target
+    })
+    .await?;
     let _ = opener
         .opener()
         .open_path(target.to_string_lossy(), None::<&str>);
@@ -1081,6 +1122,7 @@ pub fn run() {
             github_sign_in,
             github_list_repos,
             github_list_pull_requests,
+            github_load_pull_requests,
             workspace_root_path,
             workspace_list,
             workspace_download,
