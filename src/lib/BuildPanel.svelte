@@ -209,6 +209,13 @@
     await refreshRunning();
   }
 
+  /** Parts of the last build that passed and can be started. */
+  const runnable = $derived(
+    recipe.targets.filter(
+      (t) => !!t.run && result?.targets.some((r) => r.id === t.id && r.outcome === "passed"),
+    ),
+  );
+
   const icons = { pending: "○", running: "◐", ok: "✓", failed: "✗", skipped: "–" };
   const outcomeWords = {
     passed: "Passed",
@@ -345,6 +352,52 @@
           The download has been updated since this build. Build again to test the latest changes.
         </div>
       {/if}
+      {#if runnable.length}
+        <div class="launch">
+          <strong>
+            {runnable.length === 1 ? "Ready to run" : `Ready to run: ${runnable.length} parts`}
+          </strong>
+          {#each runnable as part (part.id)}
+            {@const isRunning = runningIds.includes(part.id)}
+            <div class="launch-row">
+              {#if starting === part.id}
+                <button class="primary big" disabled>Starting {part.name}…</button>
+                <button onclick={() => stop(part.id)}>Stop</button>
+                {#if part.url}
+                  <span class="hint">Waiting for its page to be ready</span>
+                {/if}
+              {:else if isRunning}
+                <span class="live">● {part.name} is running</span>
+                {#if part.url}
+                  <button class="primary" onclick={() => openUrl(part.url ?? "")}>Open it</button>
+                {/if}
+                <button
+                  onclick={() => run(part.id)}
+                  disabled={starting !== null}
+                  title="Stops the copy that is running and starts this one fresh"
+                >
+                  Run it again
+                </button>
+                <button onclick={() => stop(part.id)}>Stop</button>
+              {:else}
+                <button
+                  class="primary big"
+                  onclick={() => run(part.id)}
+                  disabled={starting !== null}
+                >
+                  ▶ Run {part.name}
+                </button>
+                <span class="hint">
+                  {part.url ? "Starts it and opens it in your browser" : "Opens in its own window"}
+                </span>
+              {/if}
+            </div>
+          {/each}
+          {#if outdatedResult}
+            <span class="hint">This runs the last build, from before the download was updated.</span>
+          {/if}
+        </div>
+      {/if}
       {#each result.targets as target (target.id)}
         {@const part = recipe.targets.find((t) => t.id === target.id)}
         <div class="outcome">
@@ -354,25 +407,6 @@
             <span class="hint">(built; it has no automated tests)</span>
           {/if}
           {#if target.detail}<span class="hint">{target.detail}</span>{/if}
-          {#if target.outcome === "passed" && part?.run}
-            {#if starting === target.id}
-              <span class="hint">
-                {part.url ? "Starting… waiting for its page to be ready" : "Starting…"}
-              </span>
-              <button onclick={() => stop(target.id)}>Stop</button>
-            {:else if runningIds.includes(target.id)}
-              <button
-                onclick={() => run(target.id)}
-                disabled={starting !== null}
-                title="Stops the copy that is running and starts this one fresh"
-              >
-                Run it again
-              </button>
-              <button onclick={() => stop(target.id)}>Stop</button>
-            {:else}
-              <button onclick={() => run(target.id)} disabled={starting !== null}>Run it</button>
-            {/if}
-          {/if}
         </div>
         {#if target.outcome === "failed" || target.outcome === "skipped"}
           <div class="failure">
@@ -486,10 +520,6 @@
     align-items: center;
   }
   .row button,
-  .outcome button {
-    padding: 4px 10px;
-    font-size: 13px;
-  }
   .ok,
   .passed {
     color: var(--good);
@@ -569,6 +599,31 @@
   }
   .result.pass {
     border-left-color: var(--good);
+  }
+  .launch {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 4px 0;
+    padding: 12px 14px;
+    border: 2px solid var(--good);
+    border-radius: 8px;
+    font-size: 14px;
+  }
+  .launch-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .launch .big {
+    padding: 9px 18px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .live {
+    color: var(--good);
+    font-weight: 600;
   }
   .failure {
     display: flex;
