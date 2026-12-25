@@ -199,8 +199,8 @@ pub fn shared_usage(root: &Path) -> Vec<SharedUsage> {
         .filter(|(_, repo)| repo.join(SHARED).is_dir())
         .map(|(owner, repo)| SharedUsage {
             repo: format!("{owner}/{}", name(&repo)),
-            history_bytes: folder_size(&history_folder(&repo)),
-            build_bytes: folder_size(&repo.join(SHARED).join("cargo-target")),
+            history_bytes: remembered_size(&history_folder(&repo)),
+            build_bytes: remembered_size(&repo.join(SHARED).join("cargo-target")),
         })
         .collect();
     found.sort_by(|a, b| a.repo.cmp(&b.repo));
@@ -213,6 +213,7 @@ pub fn shared_usage(root: &Path) -> Vec<SharedUsage> {
 pub fn remove_shared(root: &Path, repo: &str) -> Result<String, String> {
     let repo_folder = repo_folder(root, repo)?;
     let shared = repo_folder.join(SHARED);
+    forget_sizes(&shared);
     if !shared.is_dir() {
         return Ok("There were no shared files.".to_string());
     }
@@ -236,6 +237,7 @@ pub fn remove_shared(root: &Path, repo: &str) -> Result<String, String> {
 /// behind. Files GitHub built that were downloaded into it are kept. Returns how many files
 /// and folders went.
 pub fn clean(folder: &Path) -> Result<usize, String> {
+    forget_sizes(folder);
     let removed = git(folder, &["clean", "-fdx", "-e", ".github-builds"])?;
     Ok(removed.lines().filter(|l| !l.trim().is_empty()).count())
 }
@@ -278,6 +280,65 @@ pub(crate) fn folder_size(folder: &Path) -> u64 {
         .sum()
 }
 
+/// Folder sizes that were already measured. Measuring walks every file, which takes seconds
+/// for a built download, so a size is kept until something this app does changes the folder.
+static SIZES: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A folder's size, measured once and then remembered.
+fn remembered_size(folder: &Path) -> u64 {
+    if let Some((_, size)) = SIZES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path == folder)
+    {
+        return *size;
+    }
+    let size = folder_size(folder);
+    let mut sizes = SIZES.lock().unwrap();
+    sizes.retain(|(path, _)| path != folder);
+    sizes.push((folder.to_path_buf(), size));
+    size
+}
+
+/// Forgets the remembered sizes of a folder and everything in it, so they are measured again.
+pub fn forget_sizes(folder: &Path) {
+    SIZES
+        .lock()
+        .unwrap()
+        .retain(|(path, _)| !path.starts_with(folder));
+}
+
+/// Forgets the remembered sizes of a repo's downloads and shared files (after a build or
+/// anything else that adds or removes files there).
+pub fn forget_repo_sizes(root: &Path, repo: &str) {
+    if let Ok(folder) = repo_folder(root, repo) {
+        forget_sizes(&folder);
+    }
+}
+
+/// The numbers of the pull requests of a repo that are downloaded. Reads only the notes, so
+/// it is quick however large the downloads are.
+pub fn downloaded_numbers(root: &Path, repo: &str) -> Vec<u64> {
+    let Ok(folder) = repo_folder(root, repo) else {
+        return Vec::new();
+    };
+    let mut numbers: Vec<u64> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .filter_map(|path| read_note(&path))
+                .filter(|note| note.repo == repo)
+                .map(|note| note.number)
+                .collect()
+        })
+        .unwrap_or_default();
+    numbers.sort_unstable();
+    numbers
+}
+
 fn to_workspace(folder: &Path, note: Note) -> Workspace {
     Workspace {
         repo: note.repo,
@@ -288,7 +349,7 @@ fn to_workspace(folder: &Path, note: Note) -> Workspace {
         after_merge: note.after_merge,
         shared: note.shared,
         path: folder.to_string_lossy().into_owned(),
-        size_bytes: folder_size(folder),
+        size_bytes: remembered_size(folder),
     }
 }
 
@@ -352,6 +413,8 @@ pub fn download(
     let folder = folder_for(root, repo, number)?;
     let number_text = number.to_string();
     let existing = read_note(&folder);
+    // The download and the shared history are both about to change size.
+    forget_repo_sizes(root, repo);
 
     if folder.exists() && existing.is_none() {
         return Err(format!(
@@ -442,6 +505,7 @@ pub fn download(
         shared: existing.as_ref().is_none_or(|note| note.shared),
     };
     write_note(&folder, &note)?;
+    forget_repo_sizes(root, repo);
     Ok(to_workspace(&folder, note))
 }
 
@@ -494,6 +558,7 @@ pub fn remove(root: &Path, repo: &str, number: u64) -> Result<(), String> {
             folder.display()
         ));
     }
+    forget_sizes(&folder);
     delete_folder(&folder)?;
     let _ = fs::remove_file(note_path(&folder));
     let _ = fs::remove_file(result_path(&folder));
@@ -615,6 +680,33 @@ mod tests {
         assert!(!result_path(&folder).exists());
         assert!(!root.0.join("me").exists());
         assert!(root.0.exists());
+    }
+
+    #[test]
+    fn downloaded_numbers_come_from_the_notes_alone() {
+        let root = TempRoot::new("numbers");
+        fake_download(&root.0, "me/app", 12, 100);
+        fake_download(&root.0, "me/app", 3, 200);
+        fake_download(&root.0, "me/other", 9, 300);
+        // A folder without a note, and the shared folder, are not downloads.
+        fs::create_dir_all(root.0.join("me").join("app").join("pr-99")).unwrap();
+        fs::create_dir_all(root.0.join("me").join("app").join(".shared")).unwrap();
+        assert_eq!(downloaded_numbers(&root.0, "me/app"), vec![3, 12]);
+        assert_eq!(downloaded_numbers(&root.0, "me/none"), Vec::<u64>::new());
+        assert_eq!(downloaded_numbers(&root.0, "../bad"), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn sizes_are_remembered_until_the_folder_is_known_to_change() {
+        let root = TempRoot::new("sizes");
+        let folder = fake_download(&root.0, "me/app", 1, 100);
+        let first = list(&root.0)[0].size_bytes;
+        // A change this app didn't make isn't noticed...
+        fs::write(folder.join("built.exe"), "12345").unwrap();
+        assert_eq!(list(&root.0)[0].size_bytes, first);
+        // ...until the app is told the repo's files changed (as after a build).
+        forget_repo_sizes(&root.0, "me/app");
+        assert_eq!(list(&root.0)[0].size_bytes, first + 5);
     }
 
     #[test]

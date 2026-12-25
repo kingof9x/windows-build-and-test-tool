@@ -78,8 +78,8 @@
   $effect(() => {
     if (!autoRefresh || auth?.state !== "signed_in") return;
     const timer = setInterval(() => {
-      // Skip a turn while a refresh is still running.
-      if (!reposLoading) loadRepos();
+      // Skip a turn while a refresh is still running. Only repos that changed are reloaded.
+      if (!reposLoading) loadRepos(false);
     }, autoSeconds * 1000);
     return () => clearInterval(timer);
   });
@@ -87,8 +87,27 @@
   let onlyWithPrs = $state(true);
 
   let selected = $state<Repo | null>(null);
-  let prs = $state<PullRequest[]>([]);
-  let prsLoading = $state(false);
+
+  // Every repo's pull requests are loaded once at launch and kept here, so clicking a repo
+  // shows its list at once. They are loaded again only by Refresh or auto refresh.
+  let prsByRepo = $state<Record<string, PullRequest[]>>({});
+  let prsErrors = $state<Record<string, string>>({});
+  /** What each repo looked like in the repo list when its pull requests were last loaded. */
+  let loadedAs: Record<string, string> = {};
+  /** Repos whose pull requests are being loaded right now. */
+  let pending = $state<Record<string, true>>({});
+  let loadTotal = $state(0);
+  const loadLeft = $derived(Object.keys(pending).length);
+
+  const signature = (repo: Repo) => `${repo.open_prs}|${repo.pushed_at ?? ""}`;
+  const prs = $derived(selected ? (prsByRepo[selected.full_name] ?? []) : []);
+  const prsLoading = $derived(
+    !!selected && !(selected.full_name in prsByRepo) && selected.full_name in pending,
+  );
+  // A failed reload keeps showing the list from before; the error shows only without one.
+  const prsError = $derived(
+    selected && !(selected.full_name in prsByRepo) ? (prsErrors[selected.full_name] ?? "") : "",
+  );
 
   // How the pull request list is ordered. The choice is remembered between restarts.
   const SORTS = {
@@ -127,7 +146,6 @@
   const visiblePrs = $derived(
     sortedPrs.filter((pr) => pr.state === "open" || showPast || hasFiles(pr)),
   );
-  let prsError = $state("");
 
   const login = $derived(auth?.state === "signed_in" ? auth.login : "");
   const visibleRepos = $derived(
@@ -177,16 +195,35 @@
     }
   }
 
-  async function loadRepos() {
+  /**
+   * Reloads the repo list, then pull requests. With `everything` (launch and the Refresh
+   * button) every repo's pull requests are loaded again. Without it (auto refresh) only the
+   * open repo and repos that changed on GitHub since they were last loaded are.
+   */
+  async function loadRepos(everything = true) {
     reposLoading = true;
     error = "";
     try {
       repos = await invoke<Repo[]>("github_list_repos");
-      if (selected) {
-        selected = repos.find((r) => r.full_name === selected?.full_name) ?? null;
-        // Refresh the open repo's pull requests too, keeping the list on screen meanwhile.
-        if (selected) await selectRepo(selected, true);
-      }
+      if (selected) selected = repos.find((r) => r.full_name === selected?.full_name) ?? null;
+      const wanted = repos.filter(
+        (r) =>
+          everything ||
+          r.full_name === selected?.full_name ||
+          loadedAs[r.full_name] !== signature(r),
+      );
+      // The repos most likely to be looked at come first: the open one, then those with
+      // downloads or open pull requests.
+      const rank = (r: Repo) =>
+        r.full_name === selected?.full_name
+          ? 0
+          : workspaces.all.some((w) => w.repo === r.full_name)
+            ? 1
+            : r.open_prs > 0
+              ? 2
+              : 3;
+      wanted.sort((a, b) => rank(a) - rank(b));
+      await loadPullRequests(wanted);
     } catch (e) {
       error = String(e);
     } finally {
@@ -194,28 +231,48 @@
     }
   }
 
-  async function selectRepo(repo: Repo, keepList = false) {
-    selected = repo;
-    prsError = "";
-    if (!keepList) {
-      prs = [];
-      prsLoading = true;
+  /** Loads the pull requests of these repos. Answers arrive one by one as "prs-loaded". */
+  async function loadPullRequests(wanted: Repo[]) {
+    if (!wanted.length) return;
+    for (const repo of wanted) {
+      pending[repo.full_name] = true;
+      loadedAs[repo.full_name] = signature(repo);
     }
+    loadTotal = Object.keys(pending).length;
     try {
-      const result = await invoke<PullRequest[]>("github_list_pull_requests", {
-        repo: repo.full_name,
-      });
-      // Ignore the answer if the user has clicked a different repo meanwhile.
-      if (selected?.full_name === repo.full_name) prs = result;
+      await invoke("github_load_pull_requests", { repos: wanted.map((r) => r.full_name) });
+    } finally {
+      for (const repo of wanted) delete pending[repo.full_name];
+    }
+  }
+
+  function pullRequestsLoaded(repo: string, list: PullRequest[] | null, problem: string | null) {
+    delete pending[repo];
+    if (list) {
+      prsByRepo[repo] = list;
+      delete prsErrors[repo];
       // This list is newer than the repo list's count, so the count follows it. Right after
       // a merge GitHub can still report the old count for a moment.
-      const open = result.filter((pr) => pr.state === "open").length;
-      repos = repos.map((r) => (r.full_name === repo.full_name ? { ...r, open_prs: open } : r));
-    } catch (e) {
-      if (selected?.full_name === repo.full_name) prsError = String(e);
-    } finally {
-      if (selected?.full_name === repo.full_name) prsLoading = false;
+      const open = list.filter((pr) => pr.state === "open").length;
+      repos = repos.map((r) => (r.full_name === repo ? { ...r, open_prs: open } : r));
+    } else {
+      prsErrors[repo] = problem ?? "Could not load its pull requests.";
+      // Try again at the next refresh.
+      delete loadedAs[repo];
     }
+  }
+
+  /** Shows a repo's pull requests from what is already loaded. Nothing is fetched. */
+  function selectRepo(repo: Repo) {
+    selected = repo;
+    // Only a repo whose earlier load failed is tried again on a click.
+    if (!(repo.full_name in prsByRepo) && !(repo.full_name in pending)) loadPullRequests([repo]);
+  }
+
+  /** Reloads one repo's pull requests (after a merge). */
+  function reloadRepo(name: string) {
+    const repo = repos.find((r) => r.full_name === name);
+    if (repo) loadPullRequests([repo]);
   }
 
   onMount(() => {
@@ -229,8 +286,13 @@
       }
       openUrl(DEVICE_URL);
     });
+    const stopPrs = listen<{ repo: string; prs: PullRequest[] | null; error: string | null }>(
+      "prs-loaded",
+      ({ payload }) => pullRequestsLoaded(payload.repo, payload.prs, payload.error),
+    );
     return () => {
       stop.then((off) => off());
+      stopPrs.then((off) => off());
     };
   });
 </script>
@@ -248,8 +310,12 @@
       </select>
     </label>
     <span class="hint">Signed in as <strong>{login}</strong></span>
-    <button onclick={loadRepos} disabled={reposLoading}>
-      {reposLoading ? "Refreshing…" : "Refresh"}
+    <button onclick={() => loadRepos()} disabled={reposLoading}>
+      {#if reposLoading && loadLeft}
+        Loading {loadTotal - loadLeft} of {loadTotal}…
+      {:else}
+        {reposLoading ? "Refreshing…" : "Refresh"}
+      {/if}
     </button>
   {/if}
 </header>
@@ -416,9 +482,10 @@
                   repo={selected.full_name}
                   number={pr.number}
                   onMerged={() => {
-                    loadRepos();
+                    const name = selected?.full_name ?? "";
+                    reloadRepo(name);
                     // GitHub can take a few seconds to stop listing it as open.
-                    setTimeout(loadRepos, 5000);
+                    setTimeout(() => reloadRepo(name), 5000);
                   }}
                 />
               {/if}

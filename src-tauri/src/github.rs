@@ -456,15 +456,23 @@ pub fn list_pull_requests(full_name: &str, also: &[u64]) -> Result<Vec<PullReque
     if !is_valid_repo_name(full_name) {
         return Err(format!("\"{full_name}\" is not a valid repo name."));
     }
-    let json = gh(&[
-        "pr", "list", "--repo", full_name, "--state", "open", "--limit", "200", "--json", PR_FIELDS,
-    ])?;
-    let mut prs = parse_pull_requests(&json)?;
+    // Both questions are asked at once, so the answer takes as long as the slower one.
     // "closed" on GitHub covers both merged and closed without merging.
-    let past = gh(&[
-        "pr", "list", "--repo", full_name, "--state", "closed", "--limit", PAST_LIMIT, "--json",
-        PR_FIELDS,
-    ])?;
+    let ask = |state: &'static str, limit: &'static str| {
+        move || {
+            gh(&[
+                "pr", "list", "--repo", full_name, "--state", state, "--limit", limit, "--json",
+                PR_FIELDS,
+            ])
+        }
+    };
+    let (open, past) = std::thread::scope(|scope| {
+        let past = scope.spawn(ask("closed", PAST_LIMIT));
+        let open = ask("open", "200")();
+        (open, past.join())
+    });
+    let mut prs = parse_pull_requests(&open?)?;
+    let past = past.map_err(|_| "Listing closed pull requests stopped unexpectedly.")??;
     prs.extend(parse_pull_requests(&past)?);
     for number in also {
         if !prs.iter().any(|pr| pr.number == *number) {
