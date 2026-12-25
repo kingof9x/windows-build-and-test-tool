@@ -15,13 +15,15 @@
     allowed: Method[];
     blocked: string | null;
     from_fork: boolean;
+    is_draft: boolean;
   };
 
   let {
     repo,
     number,
     onMerged,
-  }: { repo: string; number: number; onMerged: () => void } = $props();
+    onChanged,
+  }: { repo: string; number: number; onMerged: () => void; onChanged?: () => void } = $props();
 
   const METHOD_NAMES: Record<Method, string> = {
     squash: "Squash into one commit",
@@ -40,6 +42,24 @@
   let confirmingAnyway = $state(false);
   let merging = $state(false);
   let merged = $state(false);
+  let confirmingReady = $state(false);
+  let markingReady = $state(false);
+
+  /** Turns the draft into a normal pull request, then checks with GitHub again. */
+  async function markReady() {
+    markingReady = true;
+    error = "";
+    try {
+      await invoke("pr_mark_ready", { repo, number });
+      confirmingReady = false;
+      await load();
+      onChanged?.();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      markingReady = false;
+    }
+  }
 
   const passed = $derived(info?.readiness.state === "passed");
   const canSkip = $derived(passed && method !== "rebase");
@@ -71,6 +91,7 @@
   function toggle() {
     open = !open;
     confirmingAnyway = false;
+    confirmingReady = false;
   }
 
   async function merge(allowUnbuilt: boolean) {
@@ -130,7 +151,27 @@
           </p>
         {/if}
 
-        {#if info.blocked}
+        {#if info.is_draft}
+          <p class="warn">This is a draft, so it can't be merged yet.</p>
+          {#if confirmingReady}
+            <p class="hint">
+              This changes the pull request on GitHub. Anyone asked to review it may be notified,
+              and GitHub may start its checks.
+            </p>
+            <div class="buttons">
+              <button class="primary" onclick={markReady} disabled={markingReady}>
+                {markingReady ? "Marking ready…" : "Yes, mark it ready"}
+              </button>
+              <button onclick={() => (confirmingReady = false)} disabled={markingReady}>
+                Cancel
+              </button>
+            </div>
+          {:else}
+            <div class="buttons">
+              <button onclick={() => (confirmingReady = true)}>Mark ready for review</button>
+            </div>
+          {/if}
+        {:else if info.blocked}
           <p class="error">{info.blocked}</p>
         {:else if info.allowed.length === 0}
           <p class="error">This repo doesn't allow any kind of merge. Check its settings on GitHub.</p>

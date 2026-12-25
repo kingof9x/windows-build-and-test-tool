@@ -66,6 +66,8 @@ pub struct Info {
     /// Why GitHub can't merge it at the moment (conflicts, draft, closed). None when it can.
     pub blocked: Option<String>,
     pub from_fork: bool,
+    /// True for an open draft, which the app can mark ready for review.
+    pub is_draft: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,7 +122,7 @@ pub fn blocked_reason(pr: &PrState) -> Option<String> {
         return Some("This pull request is no longer open.".into());
     }
     if pr.is_draft {
-        return Some("This is a draft. Mark it ready for review on GitHub first.".into());
+        return Some("This is a draft. Mark it ready for review before merging.".into());
     }
     match pr.mergeable.as_str() {
         "CONFLICTING" => {
@@ -161,7 +163,56 @@ pub fn info(repo: &str, number: u64, result: Option<&BuildResult>) -> Result<Inf
         allowed: parse_allowed(&settings)?,
         blocked: blocked_reason(&pr),
         from_fork: pr.is_cross_repository,
+        is_draft: pr.state == "OPEN" && pr.is_draft,
         head_sha: pr.head_ref_oid,
+    })
+}
+
+/// The exact GitHub CLI arguments that turn a draft into a normal pull request.
+pub fn ready_args(repo: &str, number: u64) -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "ready".to_string(),
+        number.to_string(),
+        "--repo".to_string(),
+        repo.to_string(),
+    ]
+}
+
+/// What marking a draft ready should do, given the pull request as GitHub reports it now.
+#[derive(Debug, PartialEq)]
+pub enum ReadyStep {
+    /// Ask GitHub to mark it ready.
+    Convert,
+    /// It already is a normal pull request; nothing to do.
+    AlreadyReady,
+}
+
+pub fn ready_step(pr: &PrState) -> Result<ReadyStep, String> {
+    if pr.state != "OPEN" {
+        return Err("This pull request is no longer open.".into());
+    }
+    Ok(if pr.is_draft {
+        ReadyStep::Convert
+    } else {
+        ReadyStep::AlreadyReady
+    })
+}
+
+/// Turns a draft into a normal pull request ("ready for review").
+pub fn mark_ready(repo: &str, number: u64) -> Result<(), String> {
+    let pr = fetch_pr_state(repo, number)?;
+    if ready_step(&pr)? == ReadyStep::AlreadyReady {
+        return Ok(());
+    }
+    let args = ready_args(repo, number);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh(&args).map(|_| ()).map_err(|problem| {
+        if problem.is_empty() {
+            "GitHub refused to mark it ready for review.".to_string()
+        } else {
+            format!("GitHub refused to mark it ready for review: {problem}")
+        }
     })
 }
 
@@ -278,6 +329,24 @@ pub fn merge(request: &Request, result: Option<&BuildResult>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_is_marked_ready_only_when_it_is_an_open_draft() {
+        assert_eq!(
+            ready_args("me/app", 12),
+            vec!["pr", "ready", "12", "--repo", "me/app"]
+        );
+        assert_eq!(
+            ready_step(&pr(&[("isDraft", "true")])),
+            Ok(ReadyStep::Convert)
+        );
+        assert_eq!(ready_step(&pr(&[])), Ok(ReadyStep::AlreadyReady));
+        assert!(
+            ready_step(&pr(&[("isDraft", "true"), ("state", "\"MERGED\"")]))
+                .unwrap_err()
+                .contains("no longer open")
+        );
+    }
 
     const SHA: &str = "9f9286b262396d7e95a4ae4b23a32def28c19b8b";
 
