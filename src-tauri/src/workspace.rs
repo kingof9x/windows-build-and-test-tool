@@ -3,6 +3,9 @@
 //! Layout under the workspace root:
 //!   <root>/<owner>/<repo>/pr-<number>/        the downloaded code
 //!   <root>/<owner>/<repo>/pr-<number>.json    a note this app writes about it
+//!   <root>/<owner>/<repo>/.shared/            what the repo's pull requests share:
+//!       history.git/                          one copy of the repo's history
+//!       cargo-target/                         Rust build output
 //!
 //! The note doubles as a safety check: this app only ever deletes a folder that has one.
 
@@ -26,6 +29,10 @@ struct Note {
     /// not the pull request's own branch.
     #[serde(default)]
     after_merge: bool,
+    /// True for downloads that share history and build output with the repo's other pull
+    /// requests. Downloads from before that existed stay as they were.
+    #[serde(default)]
+    shared: bool,
 }
 
 /// One downloaded pull request, as shown in the app.
@@ -37,16 +44,200 @@ pub struct Workspace {
     pub head_sha: String,
     pub downloaded_at: u64,
     pub after_merge: bool,
+    pub shared: bool,
     pub path: String,
     pub size_bytes: u64,
 }
 
 fn folder_for(root: &Path, repo: &str, number: u64) -> Result<PathBuf, String> {
+    Ok(repo_folder(root, repo)?.join(format!("pr-{number}")))
+}
+
+/// The folder that holds what a repo's pull requests share.
+const SHARED: &str = ".shared";
+
+fn repo_folder(root: &Path, repo: &str) -> Result<PathBuf, String> {
     if !is_valid_repo_name(repo) {
         return Err(format!("\"{repo}\" is not a valid repo name."));
     }
     let (owner, name) = repo.split_once('/').expect("validated above");
-    Ok(root.join(owner).join(name).join(format!("pr-{number}")))
+    Ok(root.join(owner).join(name))
+}
+
+fn history_folder(repo_folder: &Path) -> PathBuf {
+    repo_folder.join(SHARED).join("history.git")
+}
+
+/// Where the Rust build output shared by a repo's pull requests is kept.
+pub fn shared_build_folder(root: &Path, repo: &str) -> Result<PathBuf, String> {
+    Ok(repo_folder(root, repo)?.join(SHARED).join("cargo-target"))
+}
+
+/// The shared build output folder for a download, if that download uses one.
+pub fn shared_build_of(root: &Path, repo: &str, number: u64) -> Option<PathBuf> {
+    let folder = folder_for(root, repo, number).ok()?;
+    read_note(&folder)
+        .filter(|note| note.shared)
+        .and_then(|_| shared_build_folder(root, repo).ok())
+}
+
+/// Makes sure the repo's shared history exists and is up to date, so a new download only
+/// has to fetch what that history doesn't hold yet. Returns None when it can't be set up;
+/// the download then simply fetches everything itself.
+fn prepare_history(repo_folder: &Path, repo: &str, progress: &impl Fn(&str)) -> Option<PathBuf> {
+    let history = history_folder(repo_folder);
+    if history.join("HEAD").is_file() {
+        progress("Checking the repo's shared history for new changes…");
+        let fetched = git(
+            &history,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+                "+refs/pull/*/head:refs/pull/*/head",
+            ],
+        );
+        match fetched {
+            Ok(_) => crate::activity::note(format!(
+                "{repo}: shared history was already in place and is up to date"
+            )),
+            // Still worth using: the download fetches whatever is missing.
+            Err(problem) => crate::activity::note(format!(
+                "{repo}: shared history could not be updated, using it as it is\n{problem}"
+            )),
+        }
+        return Some(history);
+    }
+    progress("Downloading the repo's history (shared by all its pull requests)…");
+    let _ = delete_folder(&history);
+    let parent = history
+        .parent()
+        .expect("history is inside the shared folder");
+    fs::create_dir_all(parent).ok()?;
+    let made = gh_in(
+        None,
+        &[
+            "repo",
+            "clone",
+            repo,
+            &history.to_string_lossy(),
+            "--",
+            "--bare",
+        ],
+    )
+    // Downloads borrow from this history, so it must never tidy anything away by itself.
+    .and_then(|_| git(&history, &["config", "gc.auto", "0"]));
+    match made {
+        Ok(_) => {
+            crate::activity::note(format!(
+                "{repo}: shared history downloaded for the first time"
+            ));
+            Some(history)
+        }
+        Err(problem) => {
+            crate::activity::note(format!(
+                "{repo}: shared history could not be set up, downloading without it\n{problem}"
+            ));
+            let _ = delete_folder(&history);
+            None
+        }
+    }
+}
+
+/// The history a download borrows from, if it does (git's "alternates").
+fn borrowed_history(folder: &Path) -> Option<PathBuf> {
+    let listed = fs::read_to_string(
+        folder
+            .join(".git")
+            .join("objects")
+            .join("info")
+            .join("alternates"),
+    )
+    .ok()?;
+    listed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(PathBuf::from)
+}
+
+/// What a repo's pull requests share on this computer.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SharedUsage {
+    pub repo: String,
+    pub history_bytes: u64,
+    pub build_bytes: u64,
+}
+
+/// The shared files of every repo that has any.
+pub fn shared_usage(root: &Path) -> Vec<SharedUsage> {
+    let subfolders = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut found: Vec<SharedUsage> = subfolders(root)
+        .iter()
+        .flat_map(|owner| {
+            subfolders(owner)
+                .into_iter()
+                .map(|repo| (name(owner), repo))
+        })
+        .filter(|(_, repo)| repo.join(SHARED).is_dir())
+        .map(|(owner, repo)| SharedUsage {
+            repo: format!("{owner}/{}", name(&repo)),
+            history_bytes: folder_size(&history_folder(&repo)),
+            build_bytes: folder_size(&repo.join(SHARED).join("cargo-target")),
+        })
+        .collect();
+    found.sort_by(|a, b| a.repo.cmp(&b.repo));
+    found
+}
+
+/// Removes a repo's shared files and says what happened. The build output always goes.
+/// The history only goes when no download of the repo is left, because downloads borrow
+/// from it and would stop working without it.
+pub fn remove_shared(root: &Path, repo: &str) -> Result<String, String> {
+    let repo_folder = repo_folder(root, repo)?;
+    let shared = repo_folder.join(SHARED);
+    if !shared.is_dir() {
+        return Ok("There were no shared files.".to_string());
+    }
+    let downloads = list(root).into_iter().filter(|w| w.repo == repo).count();
+    if downloads == 0 {
+        delete_folder(&shared)?;
+        let _ = fs::remove_dir(&repo_folder);
+        if let Some(owner_folder) = repo_folder.parent() {
+            let _ = fs::remove_dir(owner_folder);
+        }
+        return Ok("Removed the shared history and build output.".to_string());
+    }
+    delete_folder(&shared.join("cargo-target"))?;
+    Ok(format!(
+        "Removed the shared build output. The shared history was kept because {downloads} download{} of this repo still use it.",
+        if downloads == 1 { "" } else { "s" }
+    ))
+}
+
+/// Deletes everything in a download that isn't part of the repo: what earlier builds left
+/// behind. Files GitHub built that were downloaded into it are kept. Returns how many files
+/// and folders went.
+pub fn clean(folder: &Path) -> Result<usize, String> {
+    let removed = git(folder, &["clean", "-fdx", "-e", ".github-builds"])?;
+    Ok(removed.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 fn note_path(folder: &Path) -> PathBuf {
@@ -95,6 +286,7 @@ fn to_workspace(folder: &Path, note: Note) -> Workspace {
         head_sha: note.head_sha,
         downloaded_at: note.downloaded_at,
         after_merge: note.after_merge,
+        shared: note.shared,
         path: folder.to_string_lossy().into_owned(),
         size_bytes: folder_size(folder),
     }
@@ -188,14 +380,36 @@ pub fn download(
         } else {
             "Getting the latest changes…"
         });
+        if let Some(history) = borrowed_history(&folder)
+            && !history.exists()
+        {
+            return Err(
+                "This download relied on the repo's shared history, which is no longer on this computer. Use Remove files, then download it again."
+                    .to_string(),
+            );
+        }
         switch(true)?;
     } else {
         let parent = folder.parent().expect("folder is always inside the root");
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-        progress("Downloading the repo…");
+        let history = prepare_history(parent, repo, &progress);
+        let history_text = history
+            .as_deref()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        progress(if history.is_some() {
+            "Setting up the download from the shared history…"
+        } else {
+            "Downloading the repo…"
+        });
         let folder_text = folder.to_string_lossy();
-        let fresh = gh_in(None, &["repo", "clone", repo, &folder_text]).and_then(|_| {
+        let mut clone = vec!["repo", "clone", repo, &folder_text];
+        if history.is_some() {
+            // Borrow everything the shared history already holds; fetch only the rest.
+            clone.extend(["--", "--reference-if-able", &history_text]);
+        }
+        let fresh = gh_in(None, &clone).and_then(|_| {
             progress(if merged_at_commit.is_some() {
                 "Going back to how the repo was right after the merge…"
             } else {
@@ -224,6 +438,8 @@ pub fn download(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         after_merge: merged_at_commit.is_some(),
+        // A download keeps the way it was first set up.
+        shared: existing.as_ref().is_none_or(|note| note.shared),
     };
     write_note(&folder, &note)?;
     Ok(to_workspace(&folder, note))
@@ -332,6 +548,7 @@ mod tests {
             head_sha: "abc".into(),
             downloaded_at,
             after_merge: false,
+            shared: false,
         };
         write_note(&folder, &note).unwrap();
         folder
@@ -401,6 +618,64 @@ mod tests {
     }
 
     #[test]
+    fn shared_files_are_counted_and_removed_safely() {
+        let root = TempRoot::new("shared");
+        let folder = fake_download(&root.0, "me/app", 1, 100);
+        let repo = folder.parent().unwrap();
+        let history = history_folder(repo);
+        let build = shared_build_folder(&root.0, "me/app").unwrap();
+        fs::create_dir_all(&history).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::write(history.join("HEAD"), "12345").unwrap();
+        fs::write(build.join("thing.o"), "1234567").unwrap();
+
+        // The shared folder is not mistaken for a download.
+        assert_eq!(list(&root.0).len(), 1);
+        assert_eq!(
+            shared_usage(&root.0),
+            vec![SharedUsage {
+                repo: "me/app".into(),
+                history_bytes: 5,
+                build_bytes: 7
+            }]
+        );
+        // An older download doesn't use the shared build output.
+        assert_eq!(shared_build_of(&root.0, "me/app", 1), None);
+
+        // While a download is left, the history it may borrow from stays.
+        let said = remove_shared(&root.0, "me/app").unwrap();
+        assert!(said.contains("1 download of this repo"), "{said}");
+        assert!(history.exists() && !build.exists());
+
+        // Removing the last download keeps the history for the next pull request.
+        remove(&root.0, "me/app", 1).unwrap();
+        assert!(history.exists());
+        assert_eq!(shared_usage(&root.0).len(), 1);
+        remove_shared(&root.0, "me/app").unwrap();
+        assert!(!root.0.join("me").exists());
+        assert!(shared_usage(&root.0).is_empty());
+    }
+
+    #[test]
+    fn clean_removes_build_leftovers_but_not_the_repo_or_github_builds() {
+        let root = TempRoot::new("clean");
+        let folder = fake_download(&root.0, "me/app", 1, 100);
+        git(&folder, &["init", "-q"]).unwrap();
+        fs::write(folder.join(".gitignore"), "target/\n").unwrap();
+        git(&folder, &["add", "src", ".gitignore"]).unwrap();
+        fs::create_dir_all(folder.join("target")).unwrap();
+        fs::write(folder.join("target").join("app.exe"), "x").unwrap();
+        fs::write(folder.join("stray.txt"), "x").unwrap();
+        fs::create_dir_all(folder.join(".github-builds")).unwrap();
+        fs::write(folder.join(".github-builds").join("app.zip"), "x").unwrap();
+
+        assert_eq!(clean(&folder).unwrap(), 2);
+        assert!(!folder.join("target").exists() && !folder.join("stray.txt").exists());
+        assert!(folder.join("src").join("main.rs").exists());
+        assert!(folder.join(".github-builds").join("app.zip").exists());
+    }
+
+    #[test]
     fn remove_keeps_other_downloads_of_the_same_repo() {
         let root = TempRoot::new("siblings");
         fake_download(&root.0, "me/app", 1, 100);
@@ -455,13 +730,51 @@ mod tests {
         assert!(!first.branch.is_empty() && first.head_sha.len() == 40 && first.size_bytes > 0);
         assert!(Path::new(&first.path).join(".git").exists());
 
+        // The download borrows from the repo's shared history.
+        assert!(first.shared);
+        let history = borrowed_history(Path::new(&first.path)).expect("borrows history");
+        assert!(history.exists());
+        let usage = shared_usage(&root.0);
+        assert_eq!(usage.len(), 1);
+        assert!(usage[0].history_bytes > 0);
+        println!("shared history: {} bytes", usage[0].history_bytes);
+
         let again = download(&root.0, &repo, number, None, |m| println!("  {m}")).unwrap();
         assert_eq!(again.head_sha, first.head_sha);
         assert_eq!(list(&root.0).len(), 1);
+        // Git can still read everything through the borrowed history.
+        git(Path::new(&first.path), &["fsck", "--connectivity-only"]).unwrap();
+        // A second pull request of the repo reuses the history instead of downloading it.
+        if let Ok(second) = std::env::var("PRTT_TEST_PR2") {
+            let second: u64 = second.parse().unwrap();
+            let said = std::cell::RefCell::new(Vec::new());
+            let other = download(&root.0, &repo, second, None, |m| {
+                println!("  {m}");
+                said.borrow_mut().push(m.to_string());
+            })
+            .unwrap();
+            assert!(said.borrow()[0].starts_with("Checking the repo's shared history"));
+            assert_eq!(
+                borrowed_history(Path::new(&other.path)),
+                Some(history.clone())
+            );
+            let own = folder_size(&Path::new(&other.path).join(".git"));
+            println!("second download keeps {own} bytes of history of its own");
+            assert!(own < usage[0].history_bytes / 4);
+            git(Path::new(&other.path), &["fsck", "--connectivity-only"]).unwrap();
+            remove(&root.0, &repo, second).unwrap();
+        }
+        // While a download uses the history, only build output can be removed.
+        assert!(remove_shared(&root.0, &repo).unwrap().contains("was kept"));
+        assert!(history.exists());
 
         remove(&root.0, &repo, number).unwrap();
         assert!(!Path::new(&first.path).exists());
         assert!(list(&root.0).is_empty());
+        // The history stays for the next pull request until it is removed on purpose.
+        assert!(history.exists());
+        remove_shared(&root.0, &repo).unwrap();
+        assert!(!history.exists());
     }
 
     #[test]

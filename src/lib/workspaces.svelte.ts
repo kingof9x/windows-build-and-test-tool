@@ -10,14 +10,20 @@ export type Workspace = {
   downloaded_at: number;
   /** True when this is the repo as it was right after the merge, not the pull request's branch. */
   after_merge?: boolean;
+  /** True when it shares history and build output with the repo's other pull requests. */
+  shared?: boolean;
   path: string;
   size_bytes: number;
 };
+
+/** What a repo's pull requests share on this computer. */
+export type SharedUsage = { repo: string; history_bytes: number; build_bytes: number };
 
 const key = (repo: string, number: number) => `${repo}#${number}`;
 
 class Workspaces {
   all = $state<Workspace[]>([]);
+  shared = $state<SharedUsage[]>([]);
   root = $state("");
   /** Status message per pull request while a download, update or removal is running. */
   busy = $state<Record<string, string>>({});
@@ -38,6 +44,7 @@ class Workspaces {
     try {
       this.root = await invoke<string>("workspace_root_path");
       this.all = await invoke<Workspace[]>("workspace_list");
+      this.shared = await invoke<SharedUsage[]>("shared_usage");
       this.loadError = "";
     } catch (e) {
       this.loadError = String(e);
@@ -69,6 +76,15 @@ class Workspaces {
     return this.run(repo, number, "Removing…", async () => {
       await invoke("workspace_remove", { repo, number });
     });
+  }
+
+  /** Removes a repo's shared files and returns a sentence saying what went. */
+  async removeShared(repo: string): Promise<string> {
+    try {
+      return await invoke<string>("shared_remove", { repo });
+    } finally {
+      await this.load();
+    }
   }
 
   async openFolder(repo: string, number: number) {

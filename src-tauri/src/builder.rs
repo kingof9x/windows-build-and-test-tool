@@ -23,6 +23,9 @@ pub enum ToolState {
 pub struct ToolPlan {
     pub tool: Tool,
     pub state: ToolState,
+    /// When this app installed the tool itself (seconds since 1970). None for a tool that
+    /// was on the computer before, or isn't installed.
+    pub installed_by_app: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
@@ -252,6 +255,7 @@ pub fn make_plan(
             } else {
                 ToolState::Manual
             },
+            installed_by_app: None,
         })
         .collect();
 
@@ -304,11 +308,67 @@ pub fn make_plan(
 }
 
 /// Checks each tool for real and builds the plan.
-pub fn plan_for(recipe: &Recipe, target_ids: &[String]) -> Result<Plan, String> {
+pub fn plan_for(recipe: &Recipe, target_ids: &[String], ledger: &Ledger) -> Result<Plan, String> {
     let env = runner::fresh_env();
-    make_plan(recipe, target_ids, &|tool| {
+    let mut plan = make_plan(recipe, target_ids, &|tool| {
         runner::succeeds(&tool.check, &env)
-    })
+    })?;
+    mark_installed_by_app(&mut plan, &ledger.list());
+    Ok(plan)
+}
+
+/// Notes which of the tools already in place were installed by this app, and when.
+fn mark_installed_by_app(plan: &mut Plan, installed: &[crate::ledger::InstalledTool]) {
+    for item in &mut plan.tools {
+        item.installed_by_app = (item.state == ToolState::Installed)
+            .then(|| {
+                let winget_id = item.tool.winget_id.as_deref()?;
+                installed.iter().find(|t| t.winget_id == winget_id)
+            })
+            .flatten()
+            .map(|t| t.installed_at);
+    }
+}
+
+/// Lines for the top of a build log saying what was already in place, so it is clear
+/// afterwards that nothing was installed again.
+pub fn in_place_summary(plan: &Plan) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in &plan.tools {
+        lines.push(match (item.state, item.installed_by_app) {
+            (ToolState::Installed, Some(_)) => format!(
+                "{}: already in place (installed earlier by this app), not installed again",
+                item.tool.name
+            ),
+            (ToolState::Installed, None) => format!(
+                "{}: already in place (it was on this computer before this app), not installed",
+                item.tool.name
+            ),
+            (ToolState::WillInstall, _) => {
+                format!("{}: missing, will be installed now", item.tool.name)
+            }
+            (ToolState::Manual, _) => {
+                format!("{}: missing, has to be installed by hand", item.tool.name)
+            }
+        });
+    }
+    lines
+}
+
+/// Points Rust builds at the build output a repo's pull requests share, so a second pull
+/// request reuses what the first already compiled. A folder the user chose wins.
+pub fn apply_shared_build(env: &mut Env, shared: Option<&Path>) {
+    const NAME: &str = "CARGO_TARGET_DIR";
+    let Some(shared) = shared else { return };
+    let existing = env
+        .iter()
+        .position(|(key, _)| key.eq_ignore_ascii_case(NAME));
+    let value = shared.to_string_lossy().into_owned();
+    match existing {
+        Some(at) if !env[at].1.trim().is_empty() => {}
+        Some(at) => env[at].1 = value,
+        None => env.push((NAME.to_string(), value)),
+    }
 }
 
 // ---------- running ----------
@@ -440,6 +500,8 @@ pub struct Job<'a> {
     pub plan: &'a Plan,
     pub ledger: &'a Ledger,
     pub cancel: &'a Cancel,
+    /// Where Rust build output shared with the repo's other pull requests goes, if used.
+    pub shared_build: Option<&'a Path>,
 }
 
 /// The pieces of running a job that touch the real computer, so tests can replace them.
@@ -537,6 +599,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
     let tool_by_id = |id: &str| recipe.tools.iter().find(|t| t.id == id);
     let mut env = machine.fresh_env();
     apply_tool_env(&mut env, &recipe.tools);
+    apply_shared_build(&mut env, job.shared_build);
 
     // Tools that can't be used, with the reason. Starts with the ones needing a manual install.
     let mut unusable: BTreeMap<String, String> = job
@@ -671,6 +734,7 @@ pub fn run_job(job: &Job, machine: &mut dyn Machine, emit: &dyn Fn(BuildEvent)) 
                 // Pick up the PATH changes the installer just made, then check it really works.
                 env = machine.fresh_env();
                 apply_tool_env(&mut env, &recipe.tools);
+                apply_shared_build(&mut env, job.shared_build);
                 let works = machine.succeeds(&tool.check, &env);
                 if ok && works {
                     let existed = leftovers_before.remove(&tool.id).unwrap_or_default();
@@ -944,6 +1008,7 @@ mod tests {
             plan: &plan,
             ledger: &ledger,
             cancel: &cancel,
+            shared_build: None,
         };
         let result = run_job(&job, &mut machine, &|event| events.borrow_mut().push(event));
         Run {
@@ -1040,6 +1105,59 @@ mod tests {
         assert_eq!(get("JAVA_HOME"), Some("C:\\my-own-java"));
         assert_eq!(get("ODD"), Some("100% of %NOPE% stays"));
         assert_eq!(env.len(), 4);
+    }
+
+    #[test]
+    fn shared_build_output_is_used_unless_the_user_chose_a_folder() {
+        let shared = Path::new("C:\\work\\me\\app\\.shared\\cargo-target");
+        let mut env: Env = vec![("PATH".into(), "x".into())];
+        apply_shared_build(&mut env, None);
+        assert_eq!(env.len(), 1);
+        apply_shared_build(&mut env, Some(shared));
+        assert_eq!(
+            env[1],
+            (
+                "CARGO_TARGET_DIR".into(),
+                shared.to_string_lossy().into_owned()
+            )
+        );
+
+        let mut own: Env = vec![("cargo_target_dir".into(), "D:\\mine".into())];
+        apply_shared_build(&mut own, Some(shared));
+        assert_eq!(own, vec![("cargo_target_dir".into(), "D:\\mine".into())]);
+    }
+
+    #[test]
+    fn the_log_says_which_tools_were_already_in_place() {
+        let recipe = two_part_recipe();
+        let all: Vec<String> = recipe.targets.iter().map(|t| t.id.clone()).collect();
+        let first = recipe.tools[0].id.clone();
+        let mut plan = make_plan(&recipe, &all, &|tool| tool.id == first).unwrap();
+        let mine = crate::ledger::InstalledTool {
+            winget_id: recipe.tools[0].winget_id.clone().unwrap(),
+            name: recipe.tools[0].name.clone(),
+            check: String::new(),
+            installed_at: 1234,
+            before_uninstall: Vec::new(),
+            leftovers: Vec::new(),
+            leftovers_existed: Vec::new(),
+            used_by: Vec::new(),
+        };
+        // Nothing recorded: it was on the computer before this app.
+        mark_installed_by_app(&mut plan, &[]);
+        assert_eq!(plan.tools[0].installed_by_app, None);
+        assert!(in_place_summary(&plan)[0].contains("before this app"));
+        // Recorded: this app installed it earlier.
+        mark_installed_by_app(&mut plan, &[mine]);
+        assert_eq!(plan.tools[0].installed_by_app, Some(1234));
+        let lines = in_place_summary(&plan);
+        assert_eq!(lines.len(), plan.tools.len());
+        assert!(lines[0].contains("installed earlier by this app"));
+        assert!(lines[0].contains("not installed again"));
+        for (line, item) in lines.iter().zip(&plan.tools).skip(1) {
+            assert!(line.contains("missing"), "{line}");
+            assert_eq!(item.installed_by_app, None);
+        }
     }
 
     #[test]

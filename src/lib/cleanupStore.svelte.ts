@@ -19,12 +19,18 @@ export type ToolPreview = {
   before_uninstall: string[];
   leftovers: LeftoverPreview[];
 };
-export type Preview = { downloads: Workspace[]; tools: ToolPreview[] };
+export type Preview = { downloads: Workspace[]; shared_bytes: number; tools: ToolPreview[] };
 export type Report = { all_ok: boolean; lines: { ok: boolean; text: string }[] };
 
-/** What is being cleaned up: a project ("owner/name") or one tool (winget id). */
-export type Scope = { repo: string } | { tool: string };
-export const scopeKey = (scope: Scope) => ("repo" in scope ? `repo:${scope.repo}` : `tool:${scope.tool}`);
+/**
+ * What is being cleaned up: a project ("owner/name"), only the dev tools that project
+ * uses (toolsOnly), or one tool (winget id).
+ */
+export type Scope = { repo: string; toolsOnly?: boolean } | { tool: string };
+export const scopeKey = (scope: Scope) =>
+  "repo" in scope
+    ? `${scope.toolsOnly ? "repo-tools" : "repo"}:${scope.repo}`
+    : `tool:${scope.tool}`;
 
 type Session = {
   key: string;
@@ -55,7 +61,9 @@ class Cleanup {
   }
 
   private args(scope: Scope) {
-    return "repo" in scope ? { repo: scope.repo, tool: null } : { repo: null, tool: scope.tool };
+    return "repo" in scope
+      ? { repo: scope.repo, tool: null, toolsOnly: !!scope.toolsOnly }
+      : { repo: null, tool: scope.tool, toolsOnly: false };
   }
 
   /** Opens the "here is what would happen" panel. Nothing is removed yet. */

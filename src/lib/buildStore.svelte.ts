@@ -3,7 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Tool } from "./recipeStore.svelte";
 
-export type ToolPlan = { tool: Tool; state: "installed" | "will_install" | "manual" };
+export type ToolPlan = {
+  tool: Tool;
+  state: "installed" | "will_install" | "manual";
+  /** When this app installed the tool itself (seconds since 1970); null if it didn't. */
+  installed_by_app: number | null;
+};
 export type Step = {
   kind: "install" | "after_install" | "setup" | "build" | "test";
   label: string;
@@ -99,7 +104,8 @@ class Builds {
     }
   }
 
-  async start(repo: string, number: number, targets: string[]) {
+  /** With `clean`, earlier build leftovers and shared build output are deleted first. */
+  async start(repo: string, number: number, targets: string[], clean = false) {
     if (this.busy) return;
     this.job = {
       repo,
@@ -116,6 +122,7 @@ class Builds {
         repo,
         number,
         targets,
+        clean,
       });
     } catch (e) {
       if (this.job) this.job.error = String(e);
